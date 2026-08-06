@@ -2678,6 +2678,372 @@ def query_parcel_customer_price_totals(
     }
 
 
+def query_ws3_flats_profit_by_day(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    *,
+    parent_number: int | None,
+    customer_number: int | None,
+    show_parents: bool,
+    show_main: bool,
+    customer_discount: float,
+    efd_discount: float,
+    retail_fallback: float | None = None,
+    profit_account_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """WS3 flats volume and two-layer profit totals grouped by ``mail_date``."""
+    where_sql, params = _ws3_scope_where_clause(
+        conn,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+        profit_account_ids=profit_account_ids,
+        run_alias="r",
+        profile_alias="p",
+        parent_customer_alias="par",
+    )
+    priced_sql, priced_params = _ws3_flats_priced_rows_sql(
+        where_sql,
+        params,
+        customer_discount=customer_discount,
+        efd_discount=efd_discount,
+        retail_fallback=retail_fallback,
+    )
+    cur = conn.execute(
+        f"""
+        SELECT
+            pr.mail_date AS d,
+            COALESCE(SUM(pr.num_pieces), 0) AS flats_volume,
+            ROUND(SUM((pr.price_to_efd - pr.usps_cost_per_piece) * pr.num_pieces), 2)
+              AS flats_supplier_profit,
+            ROUND(SUM((pr.price_to_customer - pr.price_to_efd) * pr.num_pieces), 2)
+              AS flats_efd_profit
+        FROM ({priced_sql}) pr
+        GROUP BY pr.mail_date
+        ORDER BY pr.mail_date
+        """,
+        priced_params,
+    )
+    out: list[dict[str, Any]] = []
+    for r in cur.fetchall():
+        out.append(
+            {
+                "date": str(r["d"] or ""),
+                "flats_volume": int(r["flats_volume"] or 0),
+                "flats_supplier_profit": round(float(r["flats_supplier_profit"] or 0.0), 2),
+                "flats_efd_profit": round(float(r["flats_efd_profit"] or 0.0), 2),
+            }
+        )
+    return out
+
+
+def query_parcel_profit_by_day(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    *,
+    parent_number: int | None,
+    customer_number: int | None,
+    show_parents: bool,
+    show_main: bool,
+    profit_account_ids: list[int] | None = None,
+    parcel_fee_per_piece: float = 1.25,
+    parcel_customer_discount: float = 0.25,
+) -> list[dict[str, Any]]:
+    """
+    Parcel volume and two-layer profit totals grouped by billing calendar day.
+
+    Supplier/EFD margins use ``parcel_profit_from_raw`` per day (fee + billing − final;
+    EFD = customer price − billing − fee), so period totals are the sum of daily rows.
+    """
+    disc = max(0.0, float(parcel_customer_discount or 0.0))
+    fee_pp = max(0.0, float(parcel_fee_per_piece or 0.0))
+    pm_by_day: dict[str, tuple[dict[tuple[int, int], float], dict[int, list[int]]]] = {}
+
+    def _pm_for(ts_raw: Any) -> tuple[dict[tuple[int, int], float], dict[int, list[int]]]:
+        d_iso = iso_date_from_billing_timestamp(ts_raw)
+        od = d_iso if d_iso is not None else end_date
+        if od not in pm_by_day:
+            pm_by_day[od] = get_priority_mail_retail_rates(conn, as_of_date=od)
+        return pm_by_day[od]
+
+    where_sql, params = _parcel_billing_filters(
+        conn,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+        profit_account_ids,
+    )
+    cur = conn.execute(
+        f"""
+        SELECT br.zone, br.weight_oz, br.fully_paid_postage, br.time_stamp,
+               br.final_postage, br.billing_amount
+        FROM billing_records br
+        LEFT JOIN customers c ON br.custom_account_code = c.customer_number
+        WHERE {where_sql}
+        """,
+        params,
+    )
+
+    # Per-day accumulators: count, final, fully_paid, billing, customer_price
+    buckets: dict[str, list[float]] = {}
+    for row in cur:
+        d_iso = iso_date_from_billing_timestamp(row["time_stamp"])
+        day = d_iso if d_iso is not None else end_date
+        if day not in buckets:
+            buckets[day] = [0.0, 0.0, 0.0, 0.0, 0.0]  # count, final, fully, billing, cust_price
+        b = buckets[day]
+        b[0] += 1.0
+        b[1] += float(row["final_postage"] or 0.0)
+        b[2] += float(row["fully_paid_postage"] or 0.0)
+        b[3] += float(row["billing_amount"] or 0.0)
+
+        priced = compute_retail_cost_for_piece(
+            conn,
+            weight_oz=row["weight_oz"],
+            zone_raw=row["zone"],
+            fallback_retail=None,
+            pm_rates=_pm_for(row["time_stamp"]),
+        )
+        retail = priced.get("retail")
+        if retail is None:
+            fp = row["fully_paid_postage"]
+            if fp is None:
+                continue
+            retail = float(fp)
+        b[4] += max(0.0, float(retail) - disc)
+
+    out: list[dict[str, Any]] = []
+    for day in sorted(buckets.keys()):
+        count, final, fully, billing, cust_price = buckets[day]
+        raw = {
+            "parcel_count": int(count),
+            "total_final_postage": round(final, 2),
+            "total_fully_paid_postage": round(fully, 2),
+            "total_billing_amount": round(billing, 2),
+        }
+        computed = parcel_profit_from_raw(
+            raw,
+            parcel_fee_per_piece=fee_pp,
+            customer_price_total=round(cust_price, 2),
+        )["computed"]
+        out.append(
+            {
+                "date": day,
+                "parcel_volume": int(count),
+                "parcel_supplier_profit": round(float(computed["supplier_profit"] or 0.0), 2),
+                "parcel_efd_profit": round(float(computed["efd_profit"] or 0.0), 2),
+            }
+        )
+    return out
+
+
+def query_profit_daily_breakdown(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    *,
+    parent_number: int | None,
+    customer_number: int | None,
+    show_parents: bool,
+    show_main: bool,
+    customer_discount: float,
+    efd_discount: float,
+    parcel_fee_per_piece: float = 1.25,
+    parcel_customer_discount: float = 0.25,
+    retail_fallback: float | None = None,
+    profit_account_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    One row per calendar day with flats/parcel volumes and EFD/supplier profits.
+
+    Period combined totals should be the sum of these daily rows (day-then-sum).
+    Only days with any flats or parcel activity are returned.
+    """
+    flats = {
+        r["date"]: r
+        for r in query_ws3_flats_profit_by_day(
+            conn,
+            start_date,
+            end_date,
+            parent_number=parent_number,
+            customer_number=customer_number,
+            show_parents=show_parents,
+            show_main=show_main,
+            customer_discount=customer_discount,
+            efd_discount=efd_discount,
+            retail_fallback=retail_fallback,
+            profit_account_ids=profit_account_ids,
+        )
+    }
+    parcels = {
+        r["date"]: r
+        for r in query_parcel_profit_by_day(
+            conn,
+            start_date,
+            end_date,
+            parent_number=parent_number,
+            customer_number=customer_number,
+            show_parents=show_parents,
+            show_main=show_main,
+            profit_account_ids=profit_account_ids,
+            parcel_fee_per_piece=parcel_fee_per_piece,
+            parcel_customer_discount=parcel_customer_discount,
+        )
+    }
+    days = sorted(set(flats.keys()) | set(parcels.keys()))
+    out: list[dict[str, Any]] = []
+    for d in days:
+        f = flats.get(d) or {}
+        p = parcels.get(d) or {}
+        out.append(
+            {
+                "date": d,
+                "flats_volume": int(f.get("flats_volume") or 0),
+                "parcel_volume": int(p.get("parcel_volume") or 0),
+                "flats_efd_profit": round(float(f.get("flats_efd_profit") or 0.0), 2),
+                "parcel_efd_profit": round(float(p.get("parcel_efd_profit") or 0.0), 2),
+                "flats_supplier_profit": round(float(f.get("flats_supplier_profit") or 0.0), 2),
+                "parcel_supplier_profit": round(float(p.get("parcel_supplier_profit") or 0.0), 2),
+            }
+        )
+    return out
+
+
+def list_profit_report_parents(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    *,
+    parent_number: int | None,
+    customer_number: int | None,
+    show_parents: bool,
+    show_main: bool,
+    profit_account_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Distinct parent accounts in the profit-report scope that have flats or parcel
+    activity in the date range. Each item: ``parent_number``, ``parent_name``.
+    """
+    parent_ids: set[int] = set()
+
+    if profit_account_ids:
+        parent_ids = {effective_parent_account_for_ws3(conn, int(i)) for i in profit_account_ids}
+    elif parent_number is not None:
+        parent_ids = {int(parent_number)}
+    elif customer_number is not None:
+        parent_ids = {effective_parent_account_for_ws3(conn, int(customer_number))}
+    else:
+        # All parents with WS3 flats activity in range.
+        where_sql, params = _ws3_scope_where_clause(
+            conn,
+            start_date,
+            end_date,
+            None,
+            None,
+            show_parents,
+            show_main,
+            profit_account_ids=None,
+            run_alias="r",
+            profile_alias="p",
+            parent_customer_alias="par",
+        )
+        for r in conn.execute(
+            f"""
+            SELECT DISTINCT p.parent_customer_number AS pn
+            FROM ws3_mail_detail d
+            JOIN ws3_mail_runs r ON r.run_id = d.run_id
+            JOIN ws3_profiles p ON p.id = d.profile_id
+            JOIN customers par ON par.customer_number = p.parent_customer_number
+            WHERE {where_sql}
+              AND d.usps_cost_per_piece IS NOT NULL
+              AND d.num_pieces IS NOT NULL
+              AND d.num_pieces > 0
+            """,
+            params,
+        ):
+            if r["pn"] is not None:
+                parent_ids.add(int(r["pn"]))
+
+        # Parents with parcel billing activity in range.
+        where_sql, params = _parcel_billing_filters(
+            conn,
+            start_date,
+            end_date,
+            None,
+            None,
+            show_parents,
+            show_main,
+            None,
+        )
+        for r in conn.execute(
+            f"""
+            SELECT DISTINCT
+                CASE
+                    WHEN c.parent_number IS NOT NULL THEN c.parent_number
+                    ELSE c.customer_number
+                END AS pn
+            FROM billing_records br
+            LEFT JOIN customers c ON br.custom_account_code = c.customer_number
+            WHERE {where_sql}
+              AND c.customer_number IS NOT NULL
+            """,
+            params,
+        ):
+            if r["pn"] is not None:
+                parent_ids.add(int(r["pn"]))
+
+    if not parent_ids:
+        return []
+
+    # When scope was explicit (chips / toolbar), keep only parents that still
+    # have activity so empty parent sheets are omitted for unused chips.
+    if profit_account_ids or parent_number is not None or customer_number is not None:
+        active: set[int] = set()
+        for pn in parent_ids:
+            flats = query_ws3_flats_profit_totals(
+                conn,
+                start_date,
+                end_date,
+                parent_number=pn,
+                customer_number=None,
+                show_parents=show_parents,
+                show_main=show_main,
+                customer_discount=0.0,
+                efd_discount=0.0,
+            )
+            parcels = query_parcel_profit_totals(
+                conn,
+                start_date,
+                end_date,
+                parent_number=pn,
+                customer_number=None,
+                show_parents=show_parents,
+                show_main=show_main,
+            )
+            if int(flats.get("total_pieces") or 0) > 0 or int(parcels.get("parcel_count") or 0) > 0:
+                active.add(pn)
+        parent_ids = active
+
+    out: list[dict[str, Any]] = []
+    for pn in sorted(parent_ids):
+        row = conn.execute(
+            "SELECT customer_name FROM customers WHERE customer_number = ?",
+            (pn,),
+        ).fetchone()
+        name = (row["customer_name"] if row else f"Account {pn}") or f"Account {pn}"
+        out.append({"parent_number": pn, "parent_name": str(name).strip()})
+    out.sort(key=lambda x: (str(x["parent_name"]).lower(), int(x["parent_number"])))
+    return out
+
+
 def parcel_profit_from_raw(
     raw: dict[str, Any],
     *,

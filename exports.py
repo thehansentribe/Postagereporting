@@ -898,6 +898,316 @@ def export_postage_invoice(
         conn.close()
 
 
+def _profit_parent_sheet_name(parent_number: int, parent_name: str, used: set[str]) -> str:
+    """Excel sheet title (<=31 chars), unique within ``used``."""
+    base = f"{int(parent_number)} {str(parent_name or '').strip()}".strip() or str(int(parent_number))
+    base = re.sub(r"[:\\/?*\[\]]", " ", base).strip() or str(int(parent_number))
+    name = base[:31]
+    if name not in used:
+        used.add(name)
+        return name
+    # Disambiguate collisions while staying within 31 chars.
+    suffix = f" ({int(parent_number)})"
+    stem = base[: max(1, 31 - len(suffix))]
+    name = f"{stem}{suffix}"[:31]
+    n = 2
+    while name in used:
+        suffix = f" ({n})"
+        stem = base[: max(1, 31 - len(suffix))]
+        name = f"{stem}{suffix}"[:31]
+        n += 1
+    used.add(name)
+    return name
+
+
+def _fill_profit_summary_worksheet(
+    ws,
+    *,
+    title: str,
+    start_date: str,
+    end_date: str,
+    retail_view: dict[str, Any],
+    discount_cust: float,
+    discount_efd: float,
+    fee_efd: float,
+    parcel_fee: float,
+    totals: dict[str, Any],
+    rate_summary: list[dict[str, Any]],
+    parcel_raw: dict[str, Any],
+    daily_totals: dict[str, float],
+    styles: dict[str, Any],
+    parcel_efd_formula: str | None = None,
+) -> None:
+    """
+    Write Summary (or per-parent Summary) layout.
+
+    Combined EFD/Supplier cells use day-then-sum values from ``daily_totals``
+    (sum of per-day profits) so period totals cannot mix mid-range rates.
+    """
+    hdr_font = styles["hdr_font"]
+    hdr_fill = styles["hdr_fill"]
+    subhdr_font = styles["subhdr_font"]
+    body_font = styles["body_font"]
+    grid = styles["grid"]
+    money_fmt = styles["money_fmt"]
+    rate4_fmt = styles["rate4_fmt"]
+    int_fmt = styles["int_fmt"]
+
+    retail_rate = float(retail_view["rate"])
+    ws["A1"] = title
+    ws["A1"].font = Font(name="Calibri", bold=True, size=16)
+    ws["A3"] = "Start date"
+    ws["B3"] = start_date
+    ws["A4"] = "End date"
+    ws["B4"] = end_date
+    ws["D3"] = "Run days"
+    ws["E3"] = totals.get("run_days", 0)
+    ws["D4"] = "Total pieces"
+    ws["E4"] = totals.get("total_pieces", 0)
+    for r in (3, 4):
+        ws[f"A{r}"].font = subhdr_font
+        ws[f"B{r}"].font = body_font
+    for addr in ("D3", "D4"):
+        ws[addr].font = subhdr_font
+    ws["E3"].number_format = int_fmt
+    ws["E4"].number_format = int_fmt
+
+    tariff_eff = retail_view.get("tariff_effective_date")
+    ws["A6"] = (
+        f"Retail rate (tariff eff. {tariff_eff})" if tariff_eff else "Retail rate"
+    )
+    ws["B6"] = float(retail_rate)
+    ws["A7"] = "Flats discount to Customer"
+    ws["B7"] = discount_cust
+    ws["A8"] = "Flats discount to EFD"
+    ws["B8"] = discount_efd
+    ws["A9"] = "Sell-to rate"
+    ws["B9"] = "=B6-B7"
+    ws["A10"] = "Parcel fee to EFD ($/pc)"
+    ws["B10"] = fee_efd
+    ws["A11"] = "Parcel Reseller fee ($/pc)"
+    ws["B11"] = parcel_fee
+    for r in range(6, 12):
+        ws[f"A{r}"].font = subhdr_font
+        ws[f"B{r}"].font = body_font
+    ws["B6"].number_format = rate4_fmt
+    ws["B7"].number_format = rate4_fmt
+    ws["B8"].number_format = rate4_fmt
+    ws["B9"].number_format = rate4_fmt
+    ws["B10"].number_format = rate4_fmt
+    ws["B11"].number_format = rate4_fmt
+
+    ws["A13"] = "Flats EFD profit by sort level (WS3 rate_type)"
+    ws["A13"].font = Font(name="Calibri", bold=True, size=12)
+
+    flats_hdr = 14
+    sum_headers = [
+        "Rate Type",
+        "Pieces",
+        "Retail / pc",
+        "Avg USPS cost / pc",
+        "Price To customer",
+        "Price to EFD",
+        "EFD profit",
+        "Supplier (Lineage) Profit",
+    ]
+    for col, h in enumerate(sum_headers, start=1):
+        c = ws.cell(flats_hdr, col, h)
+        c.font = hdr_font
+        c.fill = hdr_fill
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = grid
+
+    n_rates = len(rate_summary)
+    data_start = flats_hdr + 1
+    sp_type = db.WS3_FLATS_SINGLE_PIECE_RATE_TYPE
+
+    if n_rates == 0:
+        ws.merge_cells(start_row=data_start, start_column=1, end_row=data_start, end_column=8)
+        c = ws.cell(
+            data_start,
+            1,
+            "No WS3 flats profit rows found for this date range/account scope. Import the WS3 Customer Mail Detail file for these dates (Scan Now), then re-export.",
+        )
+        c.font = Font(name="Calibri", italic=True, size=11)
+        c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        sum_row = data_start + 1
+        ws.cell(sum_row, 7, 0).number_format = money_fmt
+        ws.cell(sum_row, 8, 0).number_format = money_fmt
+        ws.cell(sum_row, 7).font = body_font
+        ws.cell(sum_row, 8).font = body_font
+    else:
+        for i, row in enumerate(rate_summary):
+            rr = data_start + i
+            rt = str(row.get("rate_type") or "")
+            ws.cell(rr, 1, rt).font = body_font
+            ws.cell(rr, 1).border = grid
+            ws.cell(rr, 1).alignment = Alignment(horizontal="left", vertical="center")
+            pcs = int(row.get("total_pieces") or 0)
+            bcell = ws.cell(rr, 2, pcs)
+            bcell.font = body_font
+            bcell.border = grid
+            bcell.number_format = int_fmt
+            bcell.alignment = Alignment(horizontal="right", vertical="center")
+            rcell = ws.cell(rr, 3, row.get("retail_rate"))
+            rcell.font = body_font
+            rcell.border = grid
+            rcell.number_format = rate4_fmt
+            rcell.alignment = Alignment(horizontal="right", vertical="center")
+            avg_usps = row.get("avg_usps_cost_per_piece")
+            cc = ws.cell(rr, 4, avg_usps)
+            cc.font = body_font
+            cc.border = grid
+            cc.number_format = rate4_fmt
+            cc.alignment = Alignment(horizontal="right", vertical="center")
+            if rt == sp_type:
+                ws.cell(rr, 5, f"=C{rr}").font = body_font
+                ws.cell(rr, 6, f"=E{rr}").font = body_font
+            else:
+                ws.cell(rr, 5, f"=C{rr}-$B$7").font = body_font
+                ws.cell(rr, 6, f"=C{rr}-$B$8").font = body_font
+            for cidx in (5, 6):
+                ws.cell(rr, cidx).border = grid
+                ws.cell(rr, cidx).number_format = rate4_fmt
+                ws.cell(rr, cidx).alignment = Alignment(horizontal="right", vertical="center")
+            ws.cell(rr, 7, f"=(E{rr}-F{rr})*B{rr}").font = body_font
+            ws.cell(rr, 7).border = grid
+            ws.cell(rr, 7).number_format = money_fmt
+            ws.cell(rr, 8, f"=(F{rr}-D{rr})*B{rr}").font = body_font
+            ws.cell(rr, 8).border = grid
+            ws.cell(rr, 8).number_format = money_fmt
+        sum_row = data_start + n_rates
+        ws.cell(sum_row, 7, f"=SUM(G{data_start}:G{sum_row - 1})").font = body_font
+        ws.cell(sum_row, 7).border = grid
+        ws.cell(sum_row, 7).number_format = money_fmt
+        ws.cell(sum_row, 8, f"=SUM(H{data_start}:H{sum_row - 1})").font = body_font
+        ws.cell(sum_row, 8).border = grid
+        ws.cell(sum_row, 8).number_format = money_fmt
+
+    parcel_title_row = sum_row + 2
+    ws.cell(parcel_title_row, 1, "Parcel Profit").font = Font(name="Calibri", bold=True, size=12)
+    ph = parcel_title_row + 1
+    for col, h in enumerate(["Line", "Description", "Value"], start=1):
+        c = ws.cell(ph, col, h)
+        c.font = hdr_font
+        c.fill = hdr_fill
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = grid
+
+    pcount = int(parcel_raw.get("parcel_count") or 0)
+    fully = float(parcel_raw.get("total_fully_paid_postage") or 0.0)
+    billing = float(parcel_raw.get("total_billing_amount") or 0.0)
+    final_postage = float(parcel_raw.get("total_final_postage") or 0.0)
+
+    r1 = ph + 1
+    ws.cell(r1, 1, 1).font = body_font
+    ws.cell(r1, 2, "Parcel count").font = body_font
+    ws.cell(r1, 3, pcount).font = body_font
+    ws.cell(r1, 3).number_format = int_fmt
+    for c in (1, 2, 3):
+        ws.cell(r1, c).border = grid
+
+    r_final = ph + 2
+    ws.cell(r_final, 1, 3).font = body_font
+    ws.cell(r_final, 2, "Final Postage total").font = body_font
+    ws.cell(r_final, 3, round(final_postage, 2)).font = body_font
+    ws.cell(r_final, 3).number_format = money_fmt
+    for c in (1, 2, 3):
+        ws.cell(r_final, c).border = grid
+
+    r4 = ph + 3
+    ws.cell(r4, 1, 4).font = body_font
+    ws.cell(r4, 2, "Fully Paid Postage total").font = body_font
+    ws.cell(r4, 3, round(fully, 2)).font = body_font
+    ws.cell(r4, 3).number_format = money_fmt
+    for c in (1, 2, 3):
+        ws.cell(r4, c).border = grid
+
+    r5 = ph + 4
+    ws.cell(r5, 1, 5).font = body_font
+    ws.cell(r5, 2, "Billing Amount total").font = body_font
+    ws.cell(r5, 3, round(billing, 2)).font = body_font
+    ws.cell(r5, 3).number_format = money_fmt
+    for c in (1, 2, 3):
+        ws.cell(r5, c).border = grid
+
+    r6 = ph + 5
+    ws.cell(r6, 1, 6).font = body_font
+    ws.cell(r6, 2, "Parcel fee to EFD (total)").font = body_font
+    ws.cell(r6, 3, f"=$B$10*C{r1}").font = body_font
+    ws.cell(r6, 3).number_format = money_fmt
+    for c in (1, 2, 3):
+        ws.cell(r6, c).border = grid
+
+    r_sup = ph + 6
+    ws.cell(r_sup, 1, 7).font = body_font
+    ws.cell(r_sup, 2, "Supplier (Lineage) Profit").font = body_font
+    # Lineage = billing − final + qty × reseller fee (matches parcel_profit_from_raw).
+    ws.cell(r_sup, 3, f"=C{r5}-C{r_final}+$B$11*C{r1}").font = body_font
+    ws.cell(r_sup, 3).number_format = money_fmt
+    for c in (1, 2, 3):
+        ws.cell(r_sup, c).border = grid
+
+    r8 = ph + 7
+    ws.cell(r8, 1, 8).font = body_font
+    ws.cell(r8, 2, "EFD Profit").font = body_font
+    if parcel_efd_formula:
+        efd_cell = parcel_efd_formula
+    else:
+        efd_cell = round(float(daily_totals.get("parcel_efd_profit") or 0.0), 2)
+    ws.cell(r8, 3, efd_cell).font = body_font
+    ws.cell(r8, 3).number_format = money_fmt
+    for c in (1, 2, 3):
+        ws.cell(r8, c).border = grid
+
+    comb_r = r8 + 2
+    ws.cell(comb_r, 1, "Combined profit summary (sum of daily)").font = Font(
+        name="Calibri", bold=True, size=12
+    )
+    ws.cell(comb_r + 1, 2, "EFD").font = subhdr_font
+    ws.cell(comb_r + 1, 3, "Supplier (Lineage)").font = subhdr_font
+    ws.cell(comb_r + 2, 1, "Flats total profit").font = subhdr_font
+    ws.cell(comb_r + 2, 2, round(float(daily_totals.get("flats_efd_profit") or 0.0), 2)).font = body_font
+    ws.cell(comb_r + 2, 2).number_format = money_fmt
+    ws.cell(comb_r + 2, 3, round(float(daily_totals.get("flats_supplier_profit") or 0.0), 2)).font = body_font
+    ws.cell(comb_r + 2, 3).number_format = money_fmt
+    ws.cell(comb_r + 3, 1, "Parcel ").font = subhdr_font
+    ws.cell(comb_r + 3, 2, round(float(daily_totals.get("parcel_efd_profit") or 0.0), 2)).font = body_font
+    ws.cell(comb_r + 3, 2).number_format = money_fmt
+    ws.cell(comb_r + 3, 3, round(float(daily_totals.get("parcel_supplier_profit") or 0.0), 2)).font = body_font
+    ws.cell(comb_r + 3, 3).number_format = money_fmt
+    ws.cell(comb_r + 4, 1, "Total").font = subhdr_font
+    ws.cell(comb_r + 4, 2, f"=SUM(B{comb_r + 2}:B{comb_r + 3})").font = body_font
+    ws.cell(comb_r + 4, 2).number_format = money_fmt
+    ws.cell(comb_r + 4, 3, f"=SUM(C{comb_r + 2}:C{comb_r + 3})").font = body_font
+    ws.cell(comb_r + 4, 3).number_format = money_fmt
+
+    for col_letter, w in (
+        ("A", 34),
+        ("B", 16),
+        ("C", 14),
+        ("D", 14),
+        ("E", 14),
+        ("F", 14),
+        ("G", 14),
+        ("H", 18),
+    ):
+        ws.column_dimensions[col_letter].width = w
+
+
+def _sum_daily_profit_rows(daily_rows: list[dict[str, Any]]) -> dict[str, float]:
+    return {
+        "flats_efd_profit": round(sum(float(r.get("flats_efd_profit") or 0.0) for r in daily_rows), 2),
+        "parcel_efd_profit": round(sum(float(r.get("parcel_efd_profit") or 0.0) for r in daily_rows), 2),
+        "flats_supplier_profit": round(
+            sum(float(r.get("flats_supplier_profit") or 0.0) for r in daily_rows), 2
+        ),
+        "parcel_supplier_profit": round(
+            sum(float(r.get("parcel_supplier_profit") or 0.0) for r in daily_rows), 2
+        ),
+    }
+
+
 def export_profit_report_xlsx(
     start_date: str,
     end_date: str,
@@ -909,26 +1219,35 @@ def export_profit_report_xlsx(
     flats_discount: float,
     flats_discount_efd: float = 0.23,
     efd_parcel_fee: float = 1.25,
+    parcel_fee: float | None = None,
     parcel_customer_discount: float | None = None,
     profit_account_ids: list[int] | None = None,
 ) -> Path:
     """
-    Profit report workbook matching Helper Files/Profit Report Example.xlsx layout:
+    Profit report workbook:
 
-    Summary uses Excel formulas (B6–B10, flats table E–H, parcel mini-table, combined EFD/Supplier).
-    ``efd_parcel_fee`` is Summary B10 (per-piece adder to billing on the Parcel Profit sheet column Y).
-    Parcel Profit sheet is the full EFD Parcel Invoice (same as standalone EFD export).
-    Retail comes from the dated flats tariff (1-oz tier) per mail date; the flats
-    table carries one row per (rate type, tariff retail).
+    Sheets: Summary → Daily → Flats Detail → Parcel Profit → one Summary-layout
+    sheet per parent in scope.
+
+    Combined profit on Summary is the sum of per-day profits (Daily sheet) so
+    USPS rate cases are never blended across days.
+    ``efd_parcel_fee`` is Summary B10 / Parcel Profit column Y.
+    ``parcel_fee`` is the Lineage reseller fee (Summary B11; supplier = billing − final + fee).
     """
     discount_cust = max(0.0, float(flats_discount or 0.0))
     discount_efd = max(0.0, float(flats_discount_efd or 0.0))
     fee_efd = max(0.0, float(efd_parcel_fee or 0.0))
+    fee_reseller = max(0.0, float(parcel_fee if parcel_fee is not None else fee_efd))
 
     conn = db.get_connection()
     try:
+        if parcel_customer_discount is None:
+            parcel_customer_discount = float(
+                db.get_pricing_terms(conn, as_of_date=end_date)["parcel_customer_discount"]
+            )
+        parcel_disc = max(0.0, float(parcel_customer_discount or 0.0))
+
         retail_view = db.get_flats_retail_rate(conn, as_of_date=end_date)
-        retail_rate = float(retail_view["rate"])
         totals = db.query_ws3_flats_profit_totals(
             conn,
             start_date,
@@ -975,6 +1294,31 @@ def export_profit_report_xlsx(
             show_main=show_main,
             profit_account_ids=profit_account_ids,
         )
+        daily_rows = db.query_profit_daily_breakdown(
+            conn,
+            start_date,
+            end_date,
+            parent_number=parent_number,
+            customer_number=customer_number,
+            show_parents=show_parents,
+            show_main=show_main,
+            customer_discount=discount_cust,
+            efd_discount=discount_efd,
+            parcel_fee_per_piece=fee_reseller,
+            parcel_customer_discount=parcel_disc,
+            profit_account_ids=profit_account_ids,
+        )
+        daily_totals = _sum_daily_profit_rows(daily_rows)
+        parents = db.list_profit_report_parents(
+            conn,
+            start_date,
+            end_date,
+            parent_number=parent_number,
+            customer_number=customer_number,
+            show_parents=show_parents,
+            show_main=show_main,
+            profit_account_ids=profit_account_ids,
+        )
 
         wb = Workbook()
         wb.remove(wb.active)
@@ -988,6 +1332,16 @@ def export_profit_report_xlsx(
         money_fmt = "$#,##0.00"
         rate4_fmt = "0.0000"
         int_fmt = "#,##0"
+        styles = {
+            "hdr_font": hdr_font,
+            "hdr_fill": hdr_fill,
+            "subhdr_font": subhdr_font,
+            "body_font": body_font,
+            "grid": grid,
+            "money_fmt": money_fmt,
+            "rate4_fmt": rate4_fmt,
+            "int_fmt": int_fmt,
+        }
 
         def write_table(
             tws,
@@ -1022,241 +1376,79 @@ def export_profit_report_xlsx(
             tws.freeze_panes = "A2"
             tws.row_dimensions[1].height = 24
 
-        # --- Parcel Profit first (EFD invoice layout); Summary formulas reference this sheet.
-        ws_parcel = wb.create_sheet("Parcel Profit")
-        fill_efd_parcel_invoice_worksheet(
-            ws_parcel,
-            conn,
-            start_date,
-            end_date,
-            parent_number,
-            customer_number,
-            show_parents,
-            show_main,
-            set_sheet_title=None,
-            profit_account_ids=profit_account_ids,
-            price_to_efd_adder=fee_efd,
-            parcel_customer_discount=parcel_customer_discount,
-        )
-
+        # Sheet order: Summary, Daily, Flats Detail, Parcel Profit, parents…
         ws = wb.create_sheet("Summary", 0)
-        ws["A1"] = "Profit Report"
-        ws["A1"].font = Font(name="Calibri", bold=True, size=16)
-        ws["A3"] = "Start date"
-        ws["B3"] = start_date
-        ws["A4"] = "End date"
-        ws["B4"] = end_date
-        ws["D3"] = "Run days"
-        ws["E3"] = totals.get("run_days", 0)
-        ws["D4"] = "Total pieces"
-        ws["E4"] = totals.get("total_pieces", 0)
-        for r in (3, 4):
-            ws[f"A{r}"].font = subhdr_font
-            ws[f"B{r}"].font = body_font
-        for addr in ("D3", "D4"):
-            ws[addr].font = subhdr_font
-        ws["E3"].number_format = int_fmt
-        ws["E4"].number_format = int_fmt
-
-        tariff_eff = retail_view.get("tariff_effective_date")
-        ws["A6"] = (
-            f"Retail rate (tariff eff. {tariff_eff})" if tariff_eff else "Retail rate"
+        _fill_profit_summary_worksheet(
+            ws,
+            title="Profit Report",
+            start_date=start_date,
+            end_date=end_date,
+            retail_view=retail_view,
+            discount_cust=discount_cust,
+            discount_efd=discount_efd,
+            fee_efd=fee_efd,
+            parcel_fee=fee_reseller,
+            totals=totals,
+            rate_summary=rate_summary,
+            parcel_raw=parcel_raw,
+            daily_totals=daily_totals,
+            styles=styles,
+            parcel_efd_formula=(
+                f"='Parcel Profit'!B{_EFD_PARCEL_INVOICE_SUMMARY_EFD_PROFIT_ROW}"
+            ),
         )
-        ws["B6"] = float(retail_rate)
-        ws["A7"] = "Flats discount to Customer"
-        ws["B7"] = discount_cust
-        ws["A8"] = "Flats discount to EFD"
-        ws["B8"] = discount_efd
-        ws["A9"] = "Sell-to rate"
-        ws["B9"] = "=B6-B7"
-        ws["A10"] = "Parcel fee to EFD ($/pc)"
-        ws["B10"] = fee_efd
-        for r in range(6, 11):
-            ws[f"A{r}"].font = subhdr_font
-            ws[f"B{r}"].font = body_font
-        ws["B6"].number_format = rate4_fmt
-        ws["B7"].number_format = rate4_fmt
-        ws["B8"].number_format = rate4_fmt
-        ws["B9"].number_format = rate4_fmt
-        ws["B10"].number_format = rate4_fmt
 
-        ws["A12"] = "Flats EFD profit by sort level (WS3 rate_type)"
-        ws["A12"].font = Font(name="Calibri", bold=True, size=12)
-
-        flats_hdr = 13
-        sum_headers = [
-            "Rate Type",
-            "Pieces",
-            "Retail / pc",
-            "Avg USPS cost / pc",
-            "Price To customer",
-            "Price to EFD",
-            "EFD profit",
-            "Supplier (Lineage) Profit",
+        ws_daily = wb.create_sheet("Daily", 1)
+        daily_headers = [
+            "Date",
+            "Flats volume",
+            "Parcel volume",
+            "Flats Profit EFD",
+            "Parcel Profit EFD",
+            "Flats Profit Supplier",
+            "Parcel Profit Supplier",
         ]
-        for col, h in enumerate(sum_headers, start=1):
-            c = ws.cell(flats_hdr, col, h)
-            c.font = hdr_font
-            c.fill = hdr_fill
-            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            c.border = grid
-
-        n_rates = len(rate_summary)
-        data_start = flats_hdr + 1
-        sp_type = db.WS3_FLATS_SINGLE_PIECE_RATE_TYPE
-
-        if n_rates == 0:
-            ws.merge_cells(start_row=data_start, start_column=1, end_row=data_start, end_column=8)
-            c = ws.cell(
-                data_start,
-                1,
-                "No WS3 flats profit rows found for this date range/account scope. Import the WS3 Customer Mail Detail file for these dates (Scan Now), then re-export.",
+        daily_data_rows: list[list[Any]] = []
+        for r in daily_rows:
+            daily_data_rows.append(
+                [
+                    r.get("date", ""),
+                    int(r.get("flats_volume") or 0),
+                    int(r.get("parcel_volume") or 0),
+                    r.get("flats_efd_profit"),
+                    r.get("parcel_efd_profit"),
+                    r.get("flats_supplier_profit"),
+                    r.get("parcel_supplier_profit"),
+                ]
             )
-            c.font = Font(name="Calibri", italic=True, size=11)
-            c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-            sum_row = data_start + 1
-            ws.cell(sum_row, 7, 0).number_format = money_fmt
-            ws.cell(sum_row, 8, 0).number_format = money_fmt
-            ws.cell(sum_row, 7).font = body_font
-            ws.cell(sum_row, 8).font = body_font
-        else:
-            for i, row in enumerate(rate_summary):
-                rr = data_start + i
-                rt = str(row.get("rate_type") or "")
-                ws.cell(rr, 1, rt).font = body_font
-                ws.cell(rr, 1).border = grid
-                ws.cell(rr, 1).alignment = Alignment(horizontal="left", vertical="center")
-                pcs = int(row.get("total_pieces") or 0)
-                bcell = ws.cell(rr, 2, pcs)
-                bcell.font = body_font
-                bcell.border = grid
-                bcell.number_format = int_fmt
-                bcell.alignment = Alignment(horizontal="right", vertical="center")
-                # Per-row tariff retail: rows split by (rate type, retail) so a
-                # range spanning a rate case keeps each tariff's prices exact.
-                rcell = ws.cell(rr, 3, row.get("retail_rate"))
-                rcell.font = body_font
-                rcell.border = grid
-                rcell.number_format = rate4_fmt
-                rcell.alignment = Alignment(horizontal="right", vertical="center")
-                avg_usps = row.get("avg_usps_cost_per_piece")
-                cc = ws.cell(rr, 4, avg_usps)
-                cc.font = body_font
-                cc.border = grid
-                cc.number_format = rate4_fmt
-                cc.alignment = Alignment(horizontal="right", vertical="center")
-                if rt == sp_type:
-                    ws.cell(rr, 5, f"=C{rr}").font = body_font
-                    ws.cell(rr, 6, f"=E{rr}").font = body_font
+        write_table(
+            ws_daily,
+            daily_headers,
+            daily_data_rows,
+            int_cols={2, 3},
+            money_cols={4, 5, 6, 7},
+        )
+        if daily_data_rows:
+            tot_row = len(daily_data_rows) + 2
+            ws_daily.cell(tot_row, 1, "Total").font = subhdr_font
+            for col in range(2, 8):
+                letter = get_column_letter(col)
+                cell = ws_daily.cell(
+                    tot_row, col, f"=SUM({letter}2:{letter}{tot_row - 1})"
+                )
+                cell.font = body_font
+                cell.border = grid
+                if col in (2, 3):
+                    cell.number_format = int_fmt
                 else:
-                    ws.cell(rr, 5, f"=C{rr}-$B$7").font = body_font
-                    ws.cell(rr, 6, f"=C{rr}-$B$8").font = body_font
-                for cidx in (5, 6):
-                    ws.cell(rr, cidx).border = grid
-                    ws.cell(rr, cidx).number_format = rate4_fmt
-                    ws.cell(rr, cidx).alignment = Alignment(horizontal="right", vertical="center")
-                ws.cell(rr, 7, f"=(E{rr}-F{rr})*B{rr}").font = body_font
-                ws.cell(rr, 7).border = grid
-                ws.cell(rr, 7).number_format = money_fmt
-                ws.cell(rr, 8, f"=(F{rr}-D{rr})*B{rr}").font = body_font
-                ws.cell(rr, 8).border = grid
-                ws.cell(rr, 8).number_format = money_fmt
-            sum_row = data_start + n_rates
-            ws.cell(sum_row, 7, f"=SUM(G{data_start}:G{sum_row - 1})").font = body_font
-            ws.cell(sum_row, 7).border = grid
-            ws.cell(sum_row, 7).number_format = money_fmt
-            ws.cell(sum_row, 8, f"=SUM(H{data_start}:H{sum_row - 1})").font = body_font
-            ws.cell(sum_row, 8).border = grid
-            ws.cell(sum_row, 8).number_format = money_fmt
+                    cell.number_format = money_fmt
+        else:
+            ws_daily["A3"] = "No flats or parcel activity in this date range/account scope."
+            ws_daily["A3"].font = Font(name="Calibri", italic=True, size=11)
+        for i, w in enumerate([12, 14, 14, 16, 16, 18, 20], start=1):
+            ws_daily.column_dimensions[get_column_letter(i)].width = w
 
-        parcel_title_row = sum_row + 2
-        ws.cell(parcel_title_row, 1, "Parcel Profit").font = Font(name="Calibri", bold=True, size=12)
-        ph = parcel_title_row + 1
-        for col, h in enumerate(["Line", "Description", "Value"], start=1):
-            c = ws.cell(ph, col, h)
-            c.font = hdr_font
-            c.fill = hdr_fill
-            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            c.border = grid
-
-        pcount = int(parcel_raw.get("parcel_count") or 0)
-        fully = float(parcel_raw.get("total_fully_paid_postage") or 0.0)
-        billing = float(parcel_raw.get("total_billing_amount") or 0.0)
-
-        r1 = ph + 1
-        ws.cell(r1, 1, 1).font = body_font
-        ws.cell(r1, 2, "Parcel count").font = body_font
-        ws.cell(r1, 3, pcount).font = body_font
-        ws.cell(r1, 3).number_format = int_fmt
-        for c in (1, 2, 3):
-            ws.cell(r1, c).border = grid
-
-        r4 = ph + 2
-        ws.cell(r4, 1, 4).font = body_font
-        ws.cell(r4, 2, "Fully Paid Postage total").font = body_font
-        ws.cell(r4, 3, round(fully, 2)).font = body_font
-        ws.cell(r4, 3).number_format = money_fmt
-        for c in (1, 2, 3):
-            ws.cell(r4, c).border = grid
-
-        r5 = ph + 3
-        ws.cell(r5, 1, 5).font = body_font
-        ws.cell(r5, 2, "Billing Amount total").font = body_font
-        ws.cell(r5, 3, round(billing, 2)).font = body_font
-        ws.cell(r5, 3).number_format = money_fmt
-        for c in (1, 2, 3):
-            ws.cell(r5, c).border = grid
-
-        r6 = ph + 4
-        ws.cell(r6, 1, 6).font = body_font
-        ws.cell(r6, 2, "Parcel fee to EFD (total)").font = body_font
-        ws.cell(r6, 3, f"=$B$10*C{r1}").font = body_font
-        ws.cell(r6, 3).number_format = money_fmt
-        for c in (1, 2, 3):
-            ws.cell(r6, c).border = grid
-
-        r8 = ph + 5
-        ws.cell(r8, 1, 8).font = body_font
-        ws.cell(r8, 2, "EFD Profit").font = body_font
-        efd_cell = f"='Parcel Profit'!B{_EFD_PARCEL_INVOICE_SUMMARY_EFD_PROFIT_ROW}"
-        ws.cell(r8, 3, efd_cell).font = body_font
-        ws.cell(r8, 3).number_format = money_fmt
-        for c in (1, 2, 3):
-            ws.cell(r8, c).border = grid
-
-        comb_r = r8 + 2
-        ws.cell(comb_r, 1, "Combined profit summary").font = Font(name="Calibri", bold=True, size=12)
-        ws.cell(comb_r + 1, 2, "EFD").font = subhdr_font
-        ws.cell(comb_r + 1, 3, "Supplier (Lineage)").font = subhdr_font
-        ws.cell(comb_r + 2, 1, "Flats total profit").font = subhdr_font
-        ws.cell(comb_r + 2, 2, f"=G{sum_row}").font = body_font
-        ws.cell(comb_r + 2, 2).number_format = money_fmt
-        ws.cell(comb_r + 2, 3, f"=H{sum_row}").font = body_font
-        ws.cell(comb_r + 2, 3).number_format = money_fmt
-        ws.cell(comb_r + 3, 1, "Parcel ").font = subhdr_font
-        ws.cell(comb_r + 3, 2, f"=C{r8}").font = body_font
-        ws.cell(comb_r + 3, 2).number_format = money_fmt
-        ws.cell(comb_r + 3, 3, f"=C{r6}").font = body_font
-        ws.cell(comb_r + 3, 3).number_format = money_fmt
-        ws.cell(comb_r + 4, 1, "Total").font = subhdr_font
-        ws.cell(comb_r + 4, 2, f"=SUM(B{comb_r + 2}:B{comb_r + 3})").font = body_font
-        ws.cell(comb_r + 4, 2).number_format = money_fmt
-        ws.cell(comb_r + 4, 3, f"=SUM(C{comb_r + 2}:C{comb_r + 3})").font = body_font
-        ws.cell(comb_r + 4, 3).number_format = money_fmt
-
-        for col_letter, w in (
-            ("A", 34),
-            ("B", 16),
-            ("C", 12),
-            ("D", 14),
-            ("E", 14),
-            ("F", 14),
-            ("G", 14),
-            ("H", 18),
-        ):
-            ws.column_dimensions[col_letter].width = w
-
-        ws2 = wb.create_sheet("Flats Detail", 1)
+        ws2 = wb.create_sheet("Flats Detail", 2)
         det_headers = [
             "Mail Date",
             "Mail ID",
@@ -1315,6 +1507,90 @@ def export_profit_report_xlsx(
         widths = [12, 14, 18, 28, 14, 26, 16, 10, 10, 14, 12, 12, 14, 14, 14, 14, 12, 14]
         for i, w in enumerate(widths, start=1):
             ws2.column_dimensions[get_column_letter(i)].width = w
+
+        ws_parcel = wb.create_sheet("Parcel Profit", 3)
+        fill_efd_parcel_invoice_worksheet(
+            ws_parcel,
+            conn,
+            start_date,
+            end_date,
+            parent_number,
+            customer_number,
+            show_parents,
+            show_main,
+            set_sheet_title=None,
+            profit_account_ids=profit_account_ids,
+            price_to_efd_adder=fee_efd,
+            parcel_customer_discount=parcel_disc,
+        )
+
+        used_sheet_names = {"Summary", "Daily", "Flats Detail", "Parcel Profit"}
+        for parent in parents:
+            pn = int(parent["parent_number"])
+            pname = str(parent.get("parent_name") or f"Account {pn}")
+            sheet_name = _profit_parent_sheet_name(pn, pname, used_sheet_names)
+            p_totals = db.query_ws3_flats_profit_totals(
+                conn,
+                start_date,
+                end_date,
+                parent_number=pn,
+                customer_number=None,
+                show_parents=show_parents,
+                show_main=show_main,
+                customer_discount=discount_cust,
+                efd_discount=discount_efd,
+            )
+            p_rate = db.query_ws3_flats_profit_rate_type_summary(
+                conn,
+                start_date,
+                end_date,
+                parent_number=pn,
+                customer_number=None,
+                show_parents=show_parents,
+                show_main=show_main,
+                customer_discount=discount_cust,
+                efd_discount=discount_efd,
+            )
+            p_parcel = db.query_parcel_profit_totals(
+                conn,
+                start_date,
+                end_date,
+                parent_number=pn,
+                customer_number=None,
+                show_parents=show_parents,
+                show_main=show_main,
+            )
+            p_daily = db.query_profit_daily_breakdown(
+                conn,
+                start_date,
+                end_date,
+                parent_number=pn,
+                customer_number=None,
+                show_parents=show_parents,
+                show_main=show_main,
+                customer_discount=discount_cust,
+                efd_discount=discount_efd,
+                parcel_fee_per_piece=fee_reseller,
+                parcel_customer_discount=parcel_disc,
+            )
+            p_ws = wb.create_sheet(sheet_name)
+            _fill_profit_summary_worksheet(
+                p_ws,
+                title=f"Profit Report — {pname} ({pn})",
+                start_date=start_date,
+                end_date=end_date,
+                retail_view=retail_view,
+                discount_cust=discount_cust,
+                discount_efd=discount_efd,
+                fee_efd=fee_efd,
+                parcel_fee=fee_reseller,
+                totals=p_totals,
+                rate_summary=p_rate,
+                parcel_raw=p_parcel,
+                daily_totals=_sum_daily_profit_rows(p_daily),
+                styles=styles,
+                parcel_efd_formula=None,
+            )
 
         fd, tmp = tempfile.mkstemp(
             suffix=f"_Profit_{start_date}_{end_date}.xlsx",

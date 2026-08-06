@@ -1327,6 +1327,9 @@ def api_export_profit_report_xlsx():
         )
         if fe_err:
             return jsonify({"error": fe_err}), 400
+        fee_reseller, _fee_src = _resolve_knob(
+            parcel_fee, terms, "parcel_fee_per_piece"
+        )
         if request.method == "POST":
             parcel_discount = body.get("parcel_discount")
             parcel_discount = float(parcel_discount) if parcel_discount is not None else None
@@ -1344,6 +1347,7 @@ def api_export_profit_report_xlsx():
             flats_discount=float(discount),
             flats_discount_efd=float(discount_efd),
             efd_parcel_fee=float(fee_efd),
+            parcel_fee=float(fee_reseller),
             parcel_customer_discount=parcel_discount,
             profit_account_ids=profit_ids,
         )
