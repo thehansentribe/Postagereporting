@@ -414,6 +414,132 @@ def test_import_bm_csv_replace_same_filename_allowed(monkeypatch, tmp_path):
         conn.close()
 
 
+def test_import_bm_csv_sums_duplicate_account_class_weight_rows(monkeypatch, tmp_path):
+    """BM prints the same account/class/weight twice; both lines must be counted.
+
+    Account 291 / 1CMAADCL / 3 oz appeared twice at 46 pieces in the 7/22/26 report and
+    BM's own Sub Total row read 92. The unique key cannot separate the lines, so the
+    second one used to fail its insert and vanish.
+    """
+    import db as dbmod
+
+    db_path = tmp_path / "imp.db"
+    monkeypatch.setattr(dbmod, "DB_PATH", db_path)
+    dbmod.init_db()
+
+    conn = dbmod.get_connection()
+    try:
+        conn.execute("INSERT INTO customers (customer_number, customer_name) VALUES (291, 'Co')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    p = tmp_path / "BM_7_22_26_report.csv"
+    p.write_text(
+        "\n".join(
+            [
+                "Account Code,Class,Weight  (oz.),Pieces,Total Cost",
+                "291,1CMAADCL,3.0,46,32.522",
+                "291,1CMAADCL,3.0,46,32.522",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    out = importer.import_bm_csv(str(p), db_path, file_date_override="2026-07-22")
+    assert out["rows_imported"] == 1
+    assert out["merged_duplicate_rows"] == 1
+
+    conn = dbmod.get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT COUNT(*), SUM(pieces), ROUND(SUM(total_cost), 3) FROM postage_data
+            WHERE account_code = 291 AND mail_class = '1CMAADCL' AND weight_oz = 3.0
+            """
+        ).fetchone()
+        assert int(row[0]) == 1
+        assert int(row[1]) == 92
+        assert float(row[2]) == 65.044
+    finally:
+        conn.close()
+
+
+def test_import_bm_csv_reimport_does_not_double_presort_rejects(monkeypatch, tmp_path):
+    """Reject rows survive the import delete, so a re-import must not add to them again."""
+    import db as dbmod
+
+    db_path = tmp_path / "imp.db"
+    monkeypatch.setattr(dbmod, "DB_PATH", db_path)
+    dbmod.init_db()
+
+    conn = dbmod.get_connection()
+    try:
+        conn.execute("INSERT INTO customers (customer_number, customer_name) VALUES (2172, 'Co')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    p = tmp_path / "BM_7_22_26_report.csv"
+    p.write_text(
+        "Account Code,Class,Weight  (oz.),Pieces,Total Cost\n2172,OtherCls,1120.0,2,5.29\n",
+        encoding="utf-8",
+    )
+
+    for _ in range(3):
+        out = importer.import_bm_csv(str(p), db_path, file_date_override="2026-07-22")
+        assert out["diverted_presort_reject_pieces"] == 2
+
+    conn = dbmod.get_connection()
+    try:
+        total = conn.execute(
+            "SELECT COALESCE(SUM(reject_count), 0) FROM postage_presort_rejects"
+        ).fetchone()[0]
+        assert int(total) == 2
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "cell,expected",
+    [
+        ("0291", "0291"),
+        ("0267      UNBOU", "0267"),
+        ("5122      H  H", "5122"),
+        ("8402      MEMBE", "8402"),
+        ("", None),
+        ("12345", None),
+        ("Account Code", None),
+        ("Sub Total", None),
+    ],
+)
+def test_bm_account_header_code(cell, expected):
+    assert importer._bm_account_header_code(cell) == expected
+
+
+def test_parse_bm_raw_csv_account_header_with_name_in_same_cell(tmp_path):
+    """"0267      UNBOU" starts account 267; its rows must not land on the prior account."""
+    p = tmp_path / "BM_7_20_26.csv"
+    lines = [
+        "Pitney Bowes,,,,,,,,,,,,,,,,,,",
+        "5123,,,,,,,,,,,,,,,,,,",
+        ",,,,,,NOCLASS,,,,,,,,,,,,,",
+        ",,,,,,,,,,,,0.0,,,3,,0.0,,,,",
+        "0267      UNBOU,,,,,,,,,,,,,,,,,,",
+        ",,,,,,NOCLASS,,,,,,,,,,,,,",
+        ",,,,,,,,,,,,0.0,,,1779,,0.0,,,,",
+        ",,,,,,Int1stLt,,,,,,,,,,,,,",
+        ",,,,,,,,,,,,1.0,,,6,,10.50,,,,",
+    ]
+    p.write_text("\n".join(lines), encoding="utf-8-sig")
+
+    rows = importer.parse_bm_raw_csv(str(p))
+    by_account: dict[str, int] = {}
+    for r in rows:
+        by_account[r["account_code"]] = by_account.get(r["account_code"], 0) + r["pieces"]
+    assert by_account == {"5123": 3, "0267": 1785}
+
+
 def test_parse_bm_raw_csv_commas_in_numbers(tmp_path):
     """Thousands separators in weight and pieces must parse."""
     p = tmp_path / "BM_1_2_26.csv"

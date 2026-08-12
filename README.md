@@ -19,6 +19,8 @@ pip install -r requirements-dev.txt   # only needed for tests / development
 
 See **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** for run commands, testing, and environment troubleshooting.
 
+**Moving to a Windows PC:** follow **[docs/windows-install.md](docs/windows-install.md)** (Python 3.12, Git, optional LibreOffice, `run.bat`, and backup/restore).
+
 ## Run
 
 ### Double-click launcher (recommended)

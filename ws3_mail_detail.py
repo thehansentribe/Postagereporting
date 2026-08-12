@@ -31,20 +31,25 @@ SKIP_COL0 = {
 # postage rates took effect (e.g. "MXD ADC Auto" -> "MXDAuto"); both spellings are kept
 # and stored as-is so historical and new mailings both import. "ADCAuto" is included
 # defensively, mirroring the same rename pattern for "ADC Auto".
+# Later NetSort exports also emit FiveDigitAuto / MXD Machinable / SCF Machinable.
 RATE_TYPES = frozenset(
     {
         "ThreeDigitAuto",
+        "FiveDigitAuto",
         "ADC Auto",
         "ADCAuto",
         "MXD ADC Auto",
         "MXDAuto",
+        "MXD Machinable",
+        "SCF Machinable",
         "Single Piece",
     }
 )
 TOTAL_LABELS = frozenset({"Profile Total", "Customer Total"})
 
-# Rate-like labels that are intentionally NOT imported (non-automation categories).
+# Rate-like labels that are intentionally NOT imported (legacy non-automation label).
 # Kept separate so they don't trigger the unrecognized-label warning below.
+# Note: "MXD Machinable" (no "ADC") is a current NetSort label and IS imported above.
 KNOWN_IGNORED_RATE_TYPES = frozenset({"MXD ADC Machinable"})
 
 
@@ -301,13 +306,16 @@ def process_ws3_mail_detail_file(
     xls_path: str,
     db_path: Path | str,
     csv_out_path: Path | str | None = None,
+    *,
+    replace_existing: bool = False,
 ) -> dict[str, Any]:
     """
     Convert .xls to .xlsx, parse, insert into postage.db, refresh mail_detail_export.csv.
 
     De-duplication is by mailing identity (mail_date, mail_id) from cell BI8, not by
     filename: browsers reuse download suffixes like "(15)", so the same name can hold
-    unrelated mailings. Skips if (mail_date, mail_id) already exists.
+    unrelated mailings. Skips if (mail_date, mail_id) already exists unless
+    ``replace_existing`` is True (deletes the prior run, then imports).
     """
     db_path = Path(db_path)
     file_name = os.path.basename(xls_path)
@@ -346,14 +354,17 @@ def process_ws3_mail_detail_file(
         (mail_date, mail_id),
     ).fetchone()
     if existing_run:
-        conn.close()
-        return {
-            "skipped": True,
-            "reason": "duplicate_mail_run",
-            "file_name": file_name,
-            "mail_date": mail_date,
-            "mail_id": mail_id,
-        }
+        if not replace_existing:
+            conn.close()
+            return {
+                "skipped": True,
+                "reason": "duplicate_mail_run",
+                "file_name": file_name,
+                "mail_date": mail_date,
+                "mail_id": mail_id,
+            }
+        conn.execute("DELETE FROM ws3_mail_runs WHERE run_id = ?", (int(existing_run["run_id"]),))
+        conn.commit()
 
     try:
         for code, name in customers.items():

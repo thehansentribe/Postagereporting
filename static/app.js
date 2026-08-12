@@ -391,8 +391,13 @@
       return;
     }
     const hide = $("hideCosts").checked;
+    const hideZones = $("hideParcelZones")?.checked ?? false;
+    let recordCount = data.total_records;
+    if (hideZones) {
+      recordCount = aggregateParcelRowsForCsv(data.rows || []).length;
+    }
     const parts = [
-      `<span>Total Records: ${fmtInt(data.total_records)}</span>`,
+      `<span>Total Records: ${fmtInt(recordCount)}</span>`,
       `<span>Total Pieces: ${fmtInt(data.total_pieces)}</span>`,
     ];
     if (!hide && data.total_retail != null) {
@@ -433,7 +438,10 @@
   function postageStickyWidths(hideCustomerNumbers) {
     return hideCustomerNumbers ? [90, 140, 140, 100] : [90, 140, 140, 70, 100];
   }
-  function parcelStickyWidths(hideCustomerNumbers) {
+  function parcelStickyWidths(hideCustomerNumbers, hideZones) {
+    if (hideZones) {
+      return hideCustomerNumbers ? [90, 140, 140] : [90, 140, 140, 70];
+    }
     return hideCustomerNumbers
       ? [90, 140, 140, 120, 55]
       : [90, 140, 140, 70, 120, 55];
@@ -549,7 +557,7 @@
     return out;
   }
 
-  function parcelTableColumns(hideCosts, hideCustomerNumbers) {
+  function parcelTableColumns(hideCosts, hideCustomerNumbers, hideZones) {
     const lbKeys = [];
     for (let i = 1; i <= 10; i++) lbKeys.push(`lb_${i}`);
     lbKeys.push("lb_10plus");
@@ -559,10 +567,12 @@
       headerKeys.push("child_number");
       headers.push("Child Number");
     }
-    headerKeys.push("mail_class", "zone", ...lbKeys, "total_qty");
+    if (!hideZones) {
+      headerKeys.push("mail_class", "zone");
+      headers.push("Mail Class", "Zone");
+    }
+    headerKeys.push(...lbKeys, "total_qty");
     headers.push(
-      "Mail Class",
-      "Zone",
       ...Array.from({ length: 10 }, (_, i) => `${i + 1} lb`),
       "10+ lb",
       "Total Qty"
@@ -956,12 +966,16 @@
   function buildParcelTable(container, data) {
     const hide = $("hideCosts").checked;
     const hideCustomerNumbers = $("hideCustomerNumbers")?.checked ?? true;
-    const stickyWidths = parcelStickyWidths(hideCustomerNumbers);
-    const { headerKeys, headers } = parcelTableColumns(hide, hideCustomerNumbers);
+    const hideZones = $("hideParcelZones")?.checked ?? false;
+    const stickyWidths = parcelStickyWidths(hideCustomerNumbers, hideZones);
+    const { headerKeys, headers } = parcelTableColumns(hide, hideCustomerNumbers, hideZones);
 
     if (!headerKeys.includes(state.sortParcel.key)) state.sortParcel.key = "date";
 
-    const rows = sortRows(data.rows || [], state.sortParcel.key, state.sortParcel.dir);
+    const sourceRows = hideZones
+      ? aggregateParcelRowsForCsv(data.rows || [])
+      : data.rows || [];
+    const rows = sortRows(sourceRows, state.sortParcel.key, state.sortParcel.dir);
 
     const nParcSticky = stickyWidths.length;
     let html = "<table class='data-table'><thead><tr>";
@@ -991,6 +1005,7 @@
           zone: row.zone != null ? String(row.zone) : "",
         };
         const isSel =
+          !hideZones &&
           state.selectedParcel &&
           state.selectedParcel.date === rowKey.date &&
           String(state.selectedParcel.child_number) === String(rowKey.child_number) &&
@@ -1028,6 +1043,7 @@
 
     container.querySelectorAll("tbody tr[data-date]").forEach((tr) => {
       tr.addEventListener("click", () => {
+        if ($("hideParcelZones")?.checked) return;
         const date = tr.getAttribute("data-date") || "";
         const childNumRaw = tr.getAttribute("data-child-number") || "";
         const mailClass = tr.getAttribute("data-mail-class") || "";
@@ -2144,6 +2160,10 @@
   async function openParcelEdit() {
     const row = selectedParcelRowFromState();
     if (!row) return;
+    if ($("hideParcelZones")?.checked) {
+      alert('Disable "Hide Zones" to edit a specific zone row.');
+      return;
+    }
     if (row.date === "Combined" || $("consolidate")?.checked) {
       alert('Disable "Consolidate Date & Mailclass" to edit a specific day.');
       return;
@@ -2322,12 +2342,23 @@
       );
     }
   }
+
+  /** Rebuild parcels table/summary when Hide Zones changes (no reload required). */
+  function applyHideParcelZonesToUi() {
+    state.selectedParcel = null;
+    if ($("btnEditParcel")) $("btnEditParcel").disabled = true;
+    if (state.parcelData) {
+      renderParcelSummaryBar($("summaryParcels"), state.parcelData);
+      buildParcelTable($("tableParcels"), state.parcelData);
+    }
+  }
   $("invoiceDiscount")?.addEventListener("input", refreshPostageFromDiscount);
   $("invoiceDiscount")?.addEventListener("change", refreshPostageFromDiscount);
   $("allocatePresortRejects")?.addEventListener("change", () => loadAll());
   $("removeZeros")?.addEventListener("change", () => loadAll());
   $("hideCosts")?.addEventListener("change", applyHideCostsToUi);
   $("hideCustomerNumbers")?.addEventListener("change", applyHideCostsToUi);
+  $("hideParcelZones")?.addEventListener("change", applyHideParcelZonesToUi);
   $("btnScan").addEventListener("click", async () => {
     try {
       const r = await fetch("/api/scan", { method: "POST" });

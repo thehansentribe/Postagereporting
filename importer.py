@@ -45,6 +45,20 @@ def _bm_is_g_column_label_not_class_code(g: str) -> bool:
     return g.strip().lower() == "class"
 
 
+# Column A usually holds the bare 4-digit account code, but Business Manager sometimes
+# prints the code and a truncated account name in the same cell ("0267      UNBOU").
+# A longer run of digits is not an account code, so keep the 4-digit requirement.
+_BM_ACCOUNT_HEADER_RE = re.compile(r"^(\d{4})(?:\s|$)")
+
+
+def _bm_account_header_code(a: str) -> str | None:
+    """Return the account code when column A starts an account block, else None."""
+    if not a:
+        return None
+    m = _BM_ACCOUNT_HEADER_RE.match(a)
+    return m.group(1) if m else None
+
+
 def _bm_cell_float(val: Any) -> float | None:
     if val is None:
         return None
@@ -239,8 +253,9 @@ def parse_bm_xlsx(xlsx_path: str) -> list[dict[str, Any]]:
             continue
         if j == "Sub Total":
             continue
-        if a and re.match(r"^\d{4}$", a):
-            current_account = a
+        account = _bm_account_header_code(a)
+        if account:
+            current_account = account
             current_class = None
             continue
         if g:
@@ -296,8 +311,9 @@ def parse_bm_raw_csv(csv_path: str) -> list[dict[str, Any]]:
                 continue
             if j == "Sub Total":
                 continue
-            if a and re.match(r"^\d{4}$", a):
-                current_account = a
+            account = _bm_account_header_code(a)
+            if account:
+                current_account = account
                 current_class = None
                 continue
             if g:
@@ -382,6 +398,13 @@ def import_bm_csv(
         "SELECT id FROM postage_imports WHERE file_name = ?", (file_name,)
     ).fetchone()
     if existing:
+        # Reject rows outlive the import row (their FK is ON DELETE SET NULL), and the
+        # insert below adds to any existing count, so clear this date's uplift rows first
+        # or a re-import doubles them.
+        cur.execute(
+            "DELETE FROM postage_presort_rejects WHERE file_date = ? AND source = ?",
+            (file_date, "bm_uplift_1120_othercls"),
+        )
         cur.execute("DELETE FROM postage_imports WHERE file_name = ?", (file_name,))
 
     cur.execute(
@@ -394,6 +417,8 @@ def import_bm_csv(
 
     unmatched: set[int] = set()
     inserted = 0
+    merged = 0
+    seen_keys: set[tuple[int, str, float]] = set()
     diverted_reject_pieces = 0
     for row in data_rows:
         account_code = strip_zeros(row.get("Account Code", ""))
@@ -435,28 +460,37 @@ def import_bm_csv(
                 diverted_reject_pieces += pcs
             continue
 
-        try:
-            cur.execute(
-                """
-                INSERT INTO postage_data
-                    (import_id, file_date, account_code, mail_class,
-                     weight_oz, pieces, total_cost, unmatched_account)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    import_id,
-                    file_date,
-                    account_code,
-                    mail_class,
-                    weight_oz,
-                    pieces,
-                    total_cost,
-                    is_unmatched,
-                ),
-            )
+        # Business Manager can print the same account/class/weight on more than one line
+        # (its own Sub Total row counts every one of them). The UNIQUE key cannot tell
+        # those lines apart, so add the duplicate's pieces rather than letting the insert
+        # fail and silently drop them.
+        cur.execute(
+            """
+            INSERT INTO postage_data
+                (import_id, file_date, account_code, mail_class,
+                 weight_oz, pieces, total_cost, unmatched_account)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(import_id, account_code, mail_class, weight_oz) DO UPDATE SET
+                pieces = postage_data.pieces + excluded.pieces,
+                total_cost = postage_data.total_cost + excluded.total_cost
+            """,
+            (
+                import_id,
+                file_date,
+                account_code,
+                mail_class,
+                weight_oz,
+                pieces,
+                total_cost,
+                is_unmatched,
+            ),
+        )
+        key = (account_code, mail_class, weight_oz)
+        if key in seen_keys:
+            merged += 1
+        else:
+            seen_keys.add(key)
             inserted += 1
-        except sqlite3.IntegrityError:
-            pass
 
     conn.commit()
     conn.close()
@@ -465,6 +499,7 @@ def import_bm_csv(
         "file_name": file_name,
         "file_date": file_date,
         "rows_imported": inserted,
+        "merged_duplicate_rows": merged,
         "diverted_presort_reject_pieces": diverted_reject_pieces,
         "unmatched": sorted(unmatched),
     }

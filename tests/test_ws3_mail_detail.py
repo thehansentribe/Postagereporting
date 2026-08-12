@@ -137,6 +137,40 @@ def test_parse_ws3_xlsx_new_rate_labels_captured(tmp_path):
     assert by_type["ADCAuto"]["pcs_rejected"] == 0
 
 
+def test_parse_ws3_xlsx_five_digit_mxd_scf_machinable_captured(tmp_path):
+    """Later NetSort labels (FiveDigitAuto / MXD Machinable / SCF Machinable) must import."""
+    wb = Workbook()
+    ws = wb.active
+    ws.cell(row=1, column=2, value="Acme Corp")
+    ws.cell(row=1, column=15, value="$ 0.970")
+    ws.cell(row=1, column=17, value="Metered")
+    ws.cell(row=2, column=8, value="301079 Acme Profile .970")
+    for i, (label, claimed, pieces) in enumerate(
+        (
+            ("FiveDigitAuto", "40.80", "40"),
+            ("MXD Machinable", "14.31", "9"),
+            ("SCF Machinable", "0.00", "7"),
+        ),
+        start=3,
+    ):
+        ws.cell(row=i, column=20, value=label)
+        ws.cell(row=i, column=41, value=claimed)
+        ws.cell(row=i, column=54, value="0")
+        ws.cell(row=i, column=67, value=pieces)
+        ws.cell(row=i, column=71, value=pieces)
+    p = tmp_path / "t.xlsx"
+    wb.save(p)
+    wb.close()
+
+    _, _, _, rows = ws3.parse_ws3_xlsx(str(p))
+    by_type = {r["rate_type"]: r for r in rows}
+    assert set(by_type) == {"FiveDigitAuto", "MXD Machinable", "SCF Machinable"}
+    assert by_type["FiveDigitAuto"]["num_pieces"] == 40
+    assert by_type["MXD Machinable"]["num_pieces"] == 9
+    assert by_type["SCF Machinable"]["num_pieces"] == 7
+    assert sum(r["num_pieces"] for r in rows) == 56
+
+
 def test_parse_ws3_xlsx_unrecognized_rate_type_skipped_and_warns(tmp_path, caplog):
     """A rate-like row with an unknown label is skipped but logged (no silent drop)."""
     wb = Workbook()
