@@ -50,56 +50,72 @@ The zip is a consistent SQLite snapshot plus whitelisted data folders. Restore o
 
 Use **Command Prompt** or **PowerShell**. Paths below assume you install under `C:\Apps\Postagereporting`; change that if you prefer.
 
-### 1. Install Python 3.12
+### 1. Install system tools with winget (recommended)
 
-1. Download the Windows installer: https://www.python.org/downloads/release/python-31210/  
-   (or the latest **3.12.x** from https://www.python.org/downloads/)
-2. Run the installer.
-3. **Check “Add python.exe to PATH”.**
-4. Prefer the option that installs the **py** launcher (default).
+[winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/) is built into modern Windows 10/11 (Homebrew-style CLI installs). Run an elevated or normal terminal:
 
-Verify in a **new** terminal:
+```bat
+winget --version
+```
+
+If that works, install everything in one shot:
+
+```bat
+winget install --id Python.Python.3.12 -e
+winget install --id Git.Git -e
+winget install --id TheDocumentFoundation.LibreOffice -e
+```
+
+Or as a single command:
+
+```bat
+winget install --id Python.Python.3.12 -e --id Git.Git -e --id TheDocumentFoundation.LibreOffice -e
+```
+
+Accept any publisher / license prompts. Then **close and reopen** the terminal so PATH updates take effect, and verify:
 
 ```bat
 py -3.12 --version
+git --version
+dir "C:\Program Files\LibreOffice\program\soffice.exe"
 ```
 
-You should see something like `Python 3.12.x`.
+You should see `Python 3.12.x`, a Git version, and `soffice.exe` listed. LibreOffice is optional if you only import `.csv` / `.xlsx` (skip that winget line if you prefer).
 
-If `py` is missing but `python` works:
+If `winget` is missing, install **App Installer** from the Microsoft Store, or use the manual download steps below.
+
+#### Manual install (if you prefer not to use winget)
+
+**Python 3.12**
+
+1. Download: https://www.python.org/downloads/ (latest **3.12.x**)
+2. Run the installer and **check “Add python.exe to PATH”.**
+3. Prefer the option that installs the **py** launcher (default).
+
+**Git**
+
+1. Download: https://git-scm.com/download/win  
+2. Install with defaults.
+
+**LibreOffice (recommended)**
+
+1. Download: https://www.libreoffice.org/download/download-libreoffice/  
+2. Install the standard Windows build (default path under `C:\Program Files\LibreOffice` is fine).
+
+The app looks for `soffice.exe` on PATH **or** at:
+
+- `C:\Program Files\LibreOffice\program\soffice.exe`
+- `C:\Program Files (x86)\LibreOffice\program\soffice.exe`
+
+No need to add LibreOffice to PATH if it lands in one of those folders.
+
+If `py` is missing after install but `python` works:
 
 ```bat
 python --version
 ```
 
-### 2. Install Git
-
-1. Download: https://git-scm.com/download/win  
-2. Install with defaults.
-3. Verify:
-
-```bat
-git --version
-```
-
-### 3. Install LibreOffice (recommended)
-
-1. Download: https://www.libreoffice.org/download/download-libreoffice/  
-2. Install the standard Windows build (default path under `C:\Program Files\LibreOffice` is fine).
-3. The app looks for `soffice.exe` on PATH **or** at:
-
-   - `C:\Program Files\LibreOffice\program\soffice.exe`
-   - `C:\Program Files (x86)\LibreOffice\program\soffice.exe`
-
-No need to add LibreOffice to PATH if it lands in one of those folders.
-
-Optional quick check:
-
-```bat
-dir "C:\Program Files\LibreOffice\program\soffice.exe"
-```
-
-### 4. Clone the repository
+### 2. Clone the repository
 
 ```bat
 mkdir C:\Apps
@@ -112,7 +128,7 @@ git pull
 
 If you do not use Git, copy the whole project folder from the Mac **except** you should still restore data via the backup zip (do not rely on copying a live `postage.db` while the Mac app is running).
 
-### 5. First launch (creates venv + installs deps)
+### 3. First launch (creates venv + installs deps)
 
 Double-click **`run.bat`**, or from the project folder:
 
@@ -132,7 +148,7 @@ What `run.bat` does:
 
 On first run, when Windows Firewall asks, choose **Allow access** (Private networks) so other computers on the LAN can reach the dashboard.
 
-### 6. Manual setup (optional — same as `run.bat`)
+### 4. Manual setup (optional — same as `run.bat`)
 
 Only needed if you prefer not to use the launcher:
 
@@ -191,6 +207,11 @@ For a stable LAN address, set a static IP or DHCP reservation on the Windows PC.
 ## Dependencies checklist (copy/paste)
 
 ```bat
+REM --- install tools (winget; reopen terminal afterward) ---
+winget install --id Python.Python.3.12 -e
+winget install --id Git.Git -e
+winget install --id TheDocumentFoundation.LibreOffice -e
+
 REM --- verify tools ---
 py -3.12 --version
 git --version
@@ -214,9 +235,10 @@ Then restore the backup zip from **System**, restart `run.bat`, and verify data.
 
 | Symptom | Fix |
 |---------|-----|
-| `py` / `python` not found | Reinstall Python 3.12 with **Add to PATH**; open a new terminal. |
+| `winget` not found | Install **App Installer** from the Microsoft Store, or use the manual download links in Part B. |
+| `py` / `python` not found | Re-run `winget install --id Python.Python.3.12 -e` (or reinstall with **Add to PATH**); open a **new** terminal. |
 | Port 8080 in use | `run.bat` tries to kill the listener; or set `set PORT=8081` before `run.bat`. |
-| Cannot convert `.xls` | Install LibreOffice; confirm `soffice.exe` under Program Files as above. |
+| Cannot convert `.xls` | `winget install --id TheDocumentFoundation.LibreOffice -e`; confirm `soffice.exe` under Program Files as above. |
 | Other PCs cannot connect | Allow port 8080 in Windows Defender Firewall; confirm `HOST=0.0.0.0` (default in `run.bat`). |
 | Restore “succeeded” but old data still shows | You must **restart** the app after staging restore. |
 | Backup zip too large / upload fails | Create a backup **without** “Include full audit archives”. |
