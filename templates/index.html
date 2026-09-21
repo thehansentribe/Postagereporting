@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Postage Dashboard</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=static_v) }}" />
 </head>
 <body>
   <div class="page">
@@ -61,6 +61,7 @@
         <span class="readiness-label" id="reportReadinessLabel">Checking reports…</span>
       </div>
       <div class="daily-report-notice hidden" id="dailyReportsNotice" role="status" aria-live="polite"></div>
+      <div class="parcel-anomaly-notice hidden" id="parcelAnomalyNotice" role="alert"></div>
       <div class="noclass-notice hidden" id="noclassNotice" role="status" aria-live="polite"></div>
       <div class="controls-row controls-options">
         <label class="check"><input type="checkbox" id="showParents" checked /> Show Parent Accounts</label>
@@ -174,11 +175,11 @@
     <div id="errorBanner" class="error-banner hidden" role="alert"></div>
 
     <section id="tabPostage" class="tab-panel" role="tabpanel">
-      <div class="summary-bar" id="summaryPostage"></div>
       <div class="table-actions">
         <button type="button" class="btn btn-edit" id="btnEditPostage" disabled>Edit selected row</button>
         <span class="table-actions-hint" id="postageEditHint">Select a row to edit transactions.</span>
       </div>
+      <div class="summary-bar" id="summaryPostage"></div>
       <div class="table-wrap loading-wrap" id="wrapPostage">
         <div class="spinner hidden" id="spinPostage"></div>
         <div class="table-scroll" id="tablePostage"></div>
@@ -186,11 +187,11 @@
     </section>
 
     <section id="tabParcels" class="tab-panel hidden" role="tabpanel">
-      <div class="summary-bar" id="summaryParcels"></div>
       <div class="table-actions">
         <button type="button" class="btn btn-edit" id="btnEditParcel" disabled>Edit selected row</button>
         <span class="table-actions-hint" id="parcelEditHint">Select a row to edit transactions.</span>
       </div>
+      <div class="summary-bar" id="summaryParcels"></div>
       <div class="table-wrap loading-wrap" id="wrapParcels">
         <div class="spinner hidden" id="spinParcels"></div>
         <div class="table-scroll" id="tableParcels"></div>
@@ -403,6 +404,6 @@
       </div>
     </div>
   </div>
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v=static_v) }}"></script>
 </body>
 </html>

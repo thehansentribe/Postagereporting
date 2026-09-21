@@ -58,6 +58,7 @@ def test_report_readiness_all_present(monkeypatch):
     assert r["missing"]["postage"] == []
     assert r["missing"]["parcel"] == []
     assert r["missing"]["ws3_presort"] == []
+    assert r["parcel_anomalies"] == []
 
 
 def test_report_readiness_reports_created(monkeypatch):
@@ -221,6 +222,7 @@ def test_api_reports_readiness(monkeypatch):
         assert j["ready"] is True
         assert "missing" in j
         assert "business_day_count" in j
+        assert j["parcel_anomalies"] == []
 
         r2 = client.get("/api/reports/readiness")
         assert r2.status_code == 400

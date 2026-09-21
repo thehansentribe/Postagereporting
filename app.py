@@ -26,6 +26,20 @@ import scheduler as report_scheduler
 app = Flask(__name__, template_folder="templates", static_folder="static")
 register_scheduler(app)
 
+
+@app.context_processor
+def _inject_static_v():
+    """Cache-bust dashboard CSS/JS after local edits (query ?v=mtime)."""
+    folder = Path(app.static_folder or "static")
+
+    def _mtime(name: str) -> int:
+        try:
+            return int((folder / name).stat().st_mtime)
+        except OSError:
+            return 0
+
+    return {"static_v": max(_mtime("app.js"), _mtime("style.css"))}
+
 _watcher_started = False
 _watcher_lock = threading.Lock()
 _scheduler_started = False

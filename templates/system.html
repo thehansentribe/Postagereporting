@@ -230,6 +230,7 @@
       <p class="system-hint">
         <strong>Download backup</strong> saves a <code>.zip</code> of the database and report data.
         <strong>Restore</strong> loads such a zip back in — useful for moving to another computer or recovering data.
+        After clicking Download, stay on this page while the zip is built (usually a few seconds; up to a minute with full archives). A success message appears when the file is saved to your Downloads folder.
         Restoring stages the data and takes effect after the app (or Windows service) is restarted; the current
         database is snapshotted to <code>postage.db.bak-restore-*</code> first, so a restore can be undone.
       </p>
@@ -239,6 +240,7 @@
           Include full audit archives (large — adds processed/ and watch/ history)
         </label>
       </p>
+      <div id="backupStatus" class="system-status hidden" role="status" aria-live="polite"></div>
       <div class="system-actions">
         <button type="button" class="btn btn-primary" id="btnDownloadBackup">Download backup</button>
       </div>

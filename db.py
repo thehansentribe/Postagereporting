@@ -6,6 +6,7 @@ import csv
 import math
 import re
 import sqlite3
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,21 @@ DEFAULT_PARCEL_ZONE_FOR_POSTAGE_FLAT_OVER_13 = DEFAULT_PARCEL_ZONE_FOR_POSTAGE_O
 # mtime -> rates map; invalidated when CSV changes on disk
 _parcel_summary_rates_cache: tuple[float, dict[tuple[int, int], tuple[float, float]]] | None = None
 _heavy_parcel_rates_cache: tuple[float, dict[tuple[int, int], tuple[float, float]]] | None = None
+
+# Daily upload check: flag a destination-state burst on an account that
+# historically almost never mails that state, especially when it sits in a
+# timestamp hole of another account that does. Does not auto-move pieces.
+PARCEL_ANOMALY_HISTORY_DAYS = 14
+PARCEL_ANOMALY_MIN_HIST_TOTAL = 10
+PARCEL_ANOMALY_MIN_CLUSTER = 15
+PARCEL_ANOMALY_STRONG_CLUSTER = 20
+PARCEL_ANOMALY_CLUSTER_GAP = timedelta(minutes=8)
+PARCEL_ANOMALY_HOLE_MARGIN = timedelta(minutes=90)
+PARCEL_ANOMALY_MAX_HIST_MEAN = 2.0
+PARCEL_ANOMALY_MAX_HIST_SHARE = 0.10
+PARCEL_ANOMALY_HOME_MIN_SHARE = 0.35
+PARCEL_ANOMALY_HOME_MIN_MEAN = 5.0
+PARCEL_ANOMALY_HOME_MIN_COUNT = 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS customers (
@@ -3845,7 +3861,9 @@ def _ws3_reject_rows_for_postage(
                 else pn
             )
             item: dict[str, Any] = {
-                "date": "Combined",
+                "date": _dashboard_row_date_label(
+                    None, consolidate=True, start_date=start_date, end_date=end_date
+                ),
                 "parent_name": parent_disp,
                 "parent_number": parent_num,
                 "child_name": par_name,
@@ -4113,6 +4131,28 @@ def _allocate_presort_rejects_into_efd_rows(
     return out
 
 
+def _dashboard_row_date_label(
+    file_date: Any,
+    *,
+    consolidate: bool,
+    start_date: str,
+    end_date: str,
+) -> str:
+    """Label for a postage/parcel dashboard row date.
+
+    A one-day range never uses Combined — there is nothing to collapse, and Combined
+    blocks row edit (edit APIs need a real mail date).
+    """
+    if start_date and start_date == end_date:
+        raw = str(file_date) if file_date is not None else ""
+        if raw and raw not in ("Combined", "COMBINED"):
+            return raw
+        return start_date
+    if consolidate or file_date is None or str(file_date) in ("Combined", "COMBINED"):
+        return "Combined"
+    return str(file_date)
+
+
 def query_postage(
     conn: sqlite3.Connection,
     start_date: str,
@@ -4233,10 +4273,9 @@ def query_postage(
             continue
 
         fd = r["file_date"]
-        if consolidate or fd is None:
-            date_str = "Combined"
-        else:
-            date_str = str(fd)
+        date_str = _dashboard_row_date_label(
+            fd, consolidate=consolidate, start_date=start_date, end_date=end_date
+        )
 
         item: dict[str, Any] = {
             "date": date_str,
@@ -5388,8 +5427,37 @@ def _load_retail_matrix_rates(
     return rate_by_zone_lb, weights_sorted
 
 
+def datetime_from_billing_timestamp(ts_raw: Any) -> datetime | None:
+    """Parse billing `time_stamp` to datetime (24-hour or AM/PM). None if unrecognized."""
+    if ts_raw is None:
+        return None
+    s = " ".join(str(ts_raw).strip().replace("\\", "/").split())
+    if not s:
+        return None
+    for fmt in (
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%y %I:%M:%S %p",
+        "%m/%d/%y %I:%M %p",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%y %H:%M:%S",
+        "%m/%d/%y %H:%M",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+    ):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def iso_date_from_billing_timestamp(ts_raw: Any) -> str | None:
     """Normalize billing `time_stamp` (e.g. M/D/YYYY HH:MM) to ISO date; None if unrecognized."""
+    dt = datetime_from_billing_timestamp(ts_raw)
+    if dt is not None:
+        return dt.date().isoformat()
     if ts_raw is None:
         return None
     s = str(ts_raw).strip()
@@ -6508,10 +6576,9 @@ def query_parcels(
             continue
 
         dk = a["date_key"]
-        if consolidate or dk is None or dk == "COMBINED":
-            date_str = "Combined"
-        else:
-            date_str = str(dk)
+        date_str = _dashboard_row_date_label(
+            dk, consolidate=consolidate, start_date=start_date, end_date=end_date
+        )
 
         item: dict[str, Any] = {
             "date": date_str,
@@ -6560,14 +6627,286 @@ def _business_days_in_range(start_date: str, end_date: str) -> list[str]:
     return days
 
 
+def _parcel_dest_state(hr_state: Any, ezconfirm_state: Any) -> str | None:
+    """Two-letter destination state from billing address fields."""
+    for raw in (hr_state, ezconfirm_state):
+        if raw is None:
+            continue
+        s = str(raw).strip().upper()
+        if not s:
+            continue
+        token = re.split(r"[^A-Z]+", s, maxsplit=1)[0]
+        if len(token) == 2:
+            return token
+    return None
+
+
+def _format_parcel_clock(dt: datetime) -> str:
+    return dt.strftime("%I:%M %p").lstrip("0")
+
+
+def _parcel_state_clusters(
+    pieces: list[dict[str, Any]],
+    state: str,
+    *,
+    max_gap: timedelta,
+    min_size: int,
+) -> list[list[dict[str, Any]]]:
+    state_pcs = [
+        p for p in pieces if p.get("state") == state and p.get("dt") is not None
+    ]
+    state_pcs.sort(key=lambda p: p["dt"])
+    if not state_pcs:
+        return []
+    clusters: list[list[dict[str, Any]]] = []
+    current = [state_pcs[0]]
+    for p in state_pcs[1:]:
+        if p["dt"] - current[-1]["dt"] <= max_gap:
+            current.append(p)
+        else:
+            if len(current) >= min_size:
+                clusters.append(current)
+            current = [p]
+    if len(current) >= min_size:
+        clusters.append(current)
+    return clusters
+
+
+def _parcel_hist_unusual_for_state(hist: dict[str, Any] | None, state: str) -> bool:
+    """True when this account mails, but almost never to ``state``.
+
+    Infrequent or first-time mailers are not flagged: a KS school district
+    that only runs a few times a month is not a mix-up just because it
+    overlaps a BCBS timestamp gap.
+    """
+    if not hist or int(hist.get("total") or 0) < PARCEL_ANOMALY_MIN_HIST_TOTAL:
+        return False
+    s_count = int(hist["by_state"].get(state, 0))
+    share = s_count / float(hist["total"])
+    mean = s_count / float(PARCEL_ANOMALY_HISTORY_DAYS)
+    return mean < PARCEL_ANOMALY_MAX_HIST_MEAN and share < PARCEL_ANOMALY_MAX_HIST_SHARE
+
+
+def _parcel_hist_home_for_state(hist: dict[str, Any] | None, state: str) -> bool:
+    if not hist or int(hist.get("total") or 0) <= 0:
+        return False
+    s_count = int(hist["by_state"].get(state, 0))
+    if s_count < PARCEL_ANOMALY_HOME_MIN_COUNT:
+        return False
+    share = s_count / float(hist["total"])
+    mean = s_count / float(PARCEL_ANOMALY_HISTORY_DAYS)
+    return share >= PARCEL_ANOMALY_HOME_MIN_SHARE or mean >= PARCEL_ANOMALY_HOME_MIN_MEAN
+
+
+def _parcel_cluster_in_account_gap(
+    home_pieces: list[dict[str, Any]],
+    cluster_start: datetime,
+    cluster_end: datetime,
+) -> bool:
+    times = sorted(p["dt"] for p in home_pieces if p.get("dt") is not None)
+    if not times:
+        return False
+    if any(cluster_start <= t <= cluster_end for t in times):
+        return False
+    before = [t for t in times if t < cluster_start]
+    after = [t for t in times if t > cluster_end]
+    if not before or not after:
+        return False
+    return (
+        cluster_start - before[-1] <= PARCEL_ANOMALY_HOLE_MARGIN
+        and after[0] - cluster_end <= PARCEL_ANOMALY_HOLE_MARGIN
+    )
+
+
+def detect_parcel_account_anomalies(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+) -> list[dict[str, Any]]:
+    """
+    Find destination-state bursts that likely landed on the wrong custom account.
+
+    Typical pattern: an operator switches accounts mid-run, so Kansas (or another
+    state) parcels dump onto an account that almost never mails there, in a
+    timestamp hole of the account that usually does. Does not change `ready`
+    and does not move pieces.
+    """
+    try:
+        range_start = date.fromisoformat(start_date)
+        range_end = date.fromisoformat(end_date)
+    except ValueError:
+        return []
+    if range_end < range_start:
+        return []
+
+    hist_from = (range_start - timedelta(days=PARCEL_ANOMALY_HISTORY_DAYS)).isoformat()
+    ts_date = _billing_ts_date_sql("br.time_stamp")
+    cur = conn.execute(
+        f"""
+        SELECT br.id, br.custom_account_code, br.account_name, br.time_stamp,
+               br.hr_state, br.ezconfirm_state,
+               c.customer_name
+        FROM billing_records br
+        LEFT JOIN customers c ON c.customer_number = br.custom_account_code
+        WHERE {ts_date} BETWEEN ? AND ?
+        """,
+        (hist_from, end_date),
+    )
+
+    pieces: list[dict[str, Any]] = []
+    for r in cur.fetchall():
+        acct_raw = r["custom_account_code"]
+        if acct_raw is None:
+            continue
+        try:
+            acct = int(acct_raw)
+        except (TypeError, ValueError):
+            continue
+        dt = datetime_from_billing_timestamp(r["time_stamp"])
+        if dt is None:
+            continue
+        name = str(r["customer_name"] or r["account_name"] or "").strip()
+        pieces.append(
+            {
+                "id": int(r["id"]),
+                "acct": acct,
+                "name": name,
+                "dt": dt,
+                "date": dt.date().isoformat(),
+                "state": _parcel_dest_state(r["hr_state"], r["ezconfirm_state"]),
+            }
+        )
+
+    if not pieces:
+        return []
+
+    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in pieces:
+        by_date[p["date"]].append(p)
+
+    anomalies: list[dict[str, Any]] = []
+    mail_d = range_start
+    while mail_d <= range_end:
+        mail_date = mail_d.isoformat()
+        day_pieces = by_date.get(mail_date) or []
+        mail_d += timedelta(days=1)
+        if not day_pieces:
+            continue
+
+        hist_cut = date.fromisoformat(mail_date) - timedelta(
+            days=PARCEL_ANOMALY_HISTORY_DAYS
+        )
+        hist: dict[int, dict[str, Any]] = {}
+        for p in pieces:
+            pd = date.fromisoformat(p["date"])
+            if pd < hist_cut or pd >= date.fromisoformat(mail_date):
+                continue
+            h = hist.setdefault(
+                p["acct"], {"total": 0, "by_state": Counter(), "name": ""}
+            )
+            h["total"] += 1
+            if p["state"]:
+                h["by_state"][p["state"]] += 1
+            if p["name"]:
+                h["name"] = p["name"]
+
+        by_acct: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        names: dict[int, str] = {}
+        for p in day_pieces:
+            by_acct[p["acct"]].append(p)
+            if p["name"]:
+                names[p["acct"]] = p["name"]
+
+        for acct, acct_pieces in by_acct.items():
+            states = {p["state"] for p in acct_pieces if p.get("state")}
+            for state in states:
+                if not _parcel_hist_unusual_for_state(hist.get(acct), state):
+                    continue
+                homes = [
+                    other
+                    for other, other_hist in hist.items()
+                    if other != acct and _parcel_hist_home_for_state(other_hist, state)
+                ]
+                if not homes:
+                    continue
+                clusters = _parcel_state_clusters(
+                    acct_pieces,
+                    state,
+                    max_gap=PARCEL_ANOMALY_CLUSTER_GAP,
+                    min_size=PARCEL_ANOMALY_MIN_CLUSTER,
+                )
+                for cluster in clusters:
+                    cluster_start = cluster[0]["dt"]
+                    cluster_end = cluster[-1]["dt"]
+                    hole_homes = [
+                        h
+                        for h in homes
+                        if _parcel_cluster_in_account_gap(
+                            by_acct.get(h, []), cluster_start, cluster_end
+                        )
+                    ]
+                    same_day_homes = [h for h in homes if h in by_acct]
+                    if hole_homes:
+                        likely = max(
+                            hole_homes,
+                            key=lambda h: int(hist[h]["by_state"].get(state, 0)),
+                        )
+                        in_gap = True
+                    elif not same_day_homes and len(cluster) >= PARCEL_ANOMALY_STRONG_CLUSTER:
+                        likely = max(
+                            homes,
+                            key=lambda h: int(hist[h]["by_state"].get(state, 0)),
+                        )
+                        in_gap = False
+                    else:
+                        continue
+
+                    from_name = names.get(acct) or (hist.get(acct) or {}).get("name") or ""
+                    likely_name = (
+                        names.get(likely) or (hist.get(likely) or {}).get("name") or ""
+                    )
+                    from_label = f"{acct} {from_name}".strip()
+                    likely_label = f"{likely} {likely_name}".strip()
+                    t0 = _format_parcel_clock(cluster_start)
+                    t1 = _format_parcel_clock(cluster_end)
+                    time_range = t0 if t0 == t1 else f"{t0}–{t1}"
+                    message = (
+                        f"{len(cluster)} {state} parcels on {from_label} ({time_range}) "
+                        f"look like they belong on {likely_label}"
+                    )
+                    anomalies.append(
+                        {
+                            "mail_date": mail_date,
+                            "from_account": acct,
+                            "from_account_name": from_name,
+                            "likely_account": likely,
+                            "likely_account_name": likely_name,
+                            "piece_count": len(cluster),
+                            "destination_state": state,
+                            "time_start": t0,
+                            "time_end": t1,
+                            "in_time_gap": in_gap,
+                            "message": message,
+                        }
+                    )
+
+    anomalies.sort(
+        key=lambda a: (a["mail_date"], a["from_account"], a["time_start"])
+    )
+    return anomalies
+
+
 def query_report_readiness(
     conn: sqlite3.Connection,
     start_date: str,
     end_date: str,
 ) -> dict[str, Any]:
     """
-  For each business day in [start_date, end_date], check postage (BM import),
-  parcel billing (mailing date on billing_records), and WS3 presort (mail_date).
+    For each business day in [start_date, end_date], check postage (BM import),
+    parcel billing (mailing date on billing_records), and WS3 presort (mail_date).
+
+    ``parcel_anomalies`` is a data-quality warning only: it does not flip
+    ``ready`` to false when source files are present.
     """
     expected = _business_days_in_range(start_date, end_date)
     expected_set = set(expected)
@@ -6658,6 +6997,7 @@ def query_report_readiness(
         )
 
     reports_created = ready and all(item["complete"] for item in daily_reports)
+    parcel_anomalies = detect_parcel_account_anomalies(conn, start_date, end_date)
 
     return {
         "ready": ready,
@@ -6671,6 +7011,7 @@ def query_report_readiness(
         },
         "reports_created": reports_created,
         "daily_reports": daily_reports,
+        "parcel_anomalies": parcel_anomalies,
     }
 
 

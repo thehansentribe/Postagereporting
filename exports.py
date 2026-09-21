@@ -638,8 +638,7 @@ def export_flats_data_grid_csv(
         conn.close()
 
 
-def fill_postage_invoice_worksheet(
-    ws,
+def collect_postage_invoice_data(
     conn: sqlite3.Connection,
     parent_number: int,
     start_date: str,
@@ -650,18 +649,13 @@ def fill_postage_invoice_worksheet(
     show_parents: bool = True,
     show_main: bool = True,
     remove_zeros: bool = False,
-    hide_costs: bool = False,
-    hide_savings: bool = False,
-    set_sheet_title: str | None = None,
-    sheet_idx: int = 1,
-    empty_invoice_if_no_data: bool = False,
-) -> bool:
+) -> dict[str, Any]:
     """
-    Write postage invoice layout onto an existing worksheet.
+    Gather postage-invoice inputs for one parent/range.
 
-    Returns True when a full invoice was written; False when only a no-data message
-    was written (standalone export). When ``empty_invoice_if_no_data`` is True, writes
-    a zeroed invoice layout so cross-sheet summary formulas still resolve.
+    Same aggregation as the Excel postage invoice (weight grid, Letter/other,
+    WS3 reject allocation, cost centers). Used by the worksheet writer and the
+    Lineage PDF (Summary L31 / I32).
     """
     cur = conn.cursor()
 
@@ -697,131 +691,245 @@ def fill_postage_invoice_worksheet(
     parent_name = parent["customer_name"] if parent else f"Account {parent_number}"
     contact = CUSTOMER_CONTACTS.get(parent_number, {})
 
+    empty: dict[str, Any] = {
+        "has_postage": False,
+        "parent_name": parent_name,
+        "contact": contact,
+        "rates": rates,
+        "weight_data": {},
+        "other_pieces": 0,
+        "other_cost": 0.0,
+        "range_total_pieces": 0,
+        "range_total_retail": 0.0,
+        "children": [],
+    }
+    if not has_postage:
+        return empty
+
+    efd_cls = db.INVOICE_EFD_FLAT_MAIL_CLASS
+    weight_data: dict[int, dict[str, Any]] = {}
+    for row in cur.execute(
+        f"""
+        SELECT CAST(ROUND(p.weight_oz) AS INTEGER) AS woz,
+               SUM(CASE WHEN p.mail_class = '{efd_cls}' THEN p.pieces ELSE 0 END) AS efd_pieces,
+               SUM(CASE WHEN p.mail_class <> '{efd_cls}' THEN p.pieces ELSE 0 END) AS reject_pieces,
+               SUM(p.total_cost) AS cost
+        FROM postage_data p
+        JOIN customers c ON p.account_code = c.customer_number
+        WHERE {scope_range_sql}
+          AND CAST(ROUND(p.weight_oz) AS INTEGER) BETWEEN 1 AND 13
+          AND p.mail_class IN {POSTAGE_INVOICE_FLAT_MAIL_SQL_IN}
+        GROUP BY CAST(ROUND(p.weight_oz) AS INTEGER)
+        """,
+        scope_range_params,
+    ):
+        woz = int(row["woz"] or 0)
+        if not (1 <= woz <= 13):
+            continue
+        efd_pc = int(row["efd_pieces"] or 0)
+        rej_pc = int(row["reject_pieces"] or 0)
+        tc = float(row["cost"] or 0.0)
+        if woz not in weight_data:
+            weight_data[woz] = {
+                "efd_pieces": 0,
+                "reject_pieces": 0,
+                "pieces": 0,
+                "cost": 0.0,
+            }
+        weight_data[woz]["efd_pieces"] += efd_pc
+        weight_data[woz]["reject_pieces"] += rej_pc
+        weight_data[woz]["pieces"] += efd_pc + rej_pc
+        weight_data[woz]["cost"] += tc
+
+    other_row = cur.execute(
+        f"""
+        SELECT COALESCE(SUM(p.pieces), 0) AS pieces,
+               COALESCE(SUM(p.total_cost), 0) AS cost
+        FROM postage_data p
+        JOIN customers c ON p.account_code = c.customer_number
+        WHERE {scope_range_sql}
+          AND (p.weight_oz IS NULL OR p.weight_oz <= 13)
+          AND (
+            (p.mail_class IS NULL OR p.mail_class NOT IN {POSTAGE_INVOICE_FLAT_MAIL_SQL_IN})
+            OR (
+              p.mail_class IN {POSTAGE_INVOICE_FLAT_MAIL_SQL_IN}
+              AND (p.weight_oz IS NULL OR p.weight_oz < 1)
+            )
+          )
+        """,
+        scope_range_params,
+    ).fetchone()
+    other_pieces = int(other_row["pieces"] or 0)
+    other_cost = float(other_row["cost"] or 0.0)
+
+    range_totals = db.query_postage(
+        conn,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+        consolidate=False,
+        remove_zeros=remove_zeros,
+        hide_costs=False,
+    )
+    range_total_pieces = int(range_totals["total_pieces"] or 0)
+    range_total_retail = float(range_totals.get("total_retail_cost") or 0.0)
+
+    rejects_by_day = db.query_total_presort_reject_counts_by_day_for_invoice(
+        conn,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+    )
+    ws3_alloc, ws3_by_oz, _ws3_by_dept = _allocate_presort_rejects_by_day_efd_only(
+        cur,
+        scope_range_sql,
+        list(scope_range_params),
+        rejects_by_day=rejects_by_day,
+    )
+    for oz, wc in ws3_by_oz.items():
+        if int(wc or 0) <= 0:
+            continue
+        if oz not in weight_data:
+            weight_data[oz] = {
+                "efd_pieces": 0,
+                "reject_pieces": 0,
+                "pieces": 0,
+                "cost": 0.0,
+            }
+        weight_data[oz]["ws3_pieces"] = int(wc)
+
+    children = _cost_centers_flats_range(
+        cur,
+        scope_range_sql,
+        list(scope_range_params),
+        parent_number,
+        customer_number,
+        rates,
+        discount,
+        ws3_by_oz=ws3_by_oz,
+        ws3_alloc=ws3_alloc,
+        remove_zeros=remove_zeros,
+    )
+    return {
+        "has_postage": True,
+        "parent_name": parent_name,
+        "contact": contact,
+        "rates": rates,
+        "weight_data": weight_data,
+        "other_pieces": other_pieces,
+        "other_cost": other_cost,
+        "range_total_pieces": range_total_pieces,
+        "range_total_retail": range_total_retail,
+        "children": children,
+    }
+
+
+def postage_invoice_flats_totals(
+    data: dict[str, Any], discount: float
+) -> tuple[float, int]:
+    """Python equivalent of postage invoice L31 (customer cost) and I32 (pieces)."""
+    rates: dict[int, float] = data.get("rates") or {}
+    weight_data: dict[int, dict[str, Any]] = data.get("weight_data") or {}
+    total = 0.0
+    for oz in range(1, 14):
+        retail = _retail_rate(rates, oz)
+        efd = round(max(0.0, retail - float(discount)), 4)
+        wd = weight_data.get(oz, {})
+        efd_pieces = int(wd.get("efd_pieces", wd.get("pieces", 0)) or 0)
+        imb_pieces = int(wd.get("reject_pieces", 0) or 0)
+        ws3_pieces = int(wd.get("ws3_pieces", 0) or 0)
+        i_discount = max(0, efd_pieces - ws3_pieces)
+        reject_pieces = imb_pieces + ws3_pieces
+        total += efd * i_discount + retail * reject_pieces
+    total += round(float(data.get("other_cost") or 0.0), 2)
+    return round(total, 2), int(data.get("range_total_pieces") or 0)
+
+
+def efd_parcel_price_to_efd_totals(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    parent_number: int | None,
+    *,
+    efd_parcel_fee: float = 1.25,
+    customer_number: int | None = None,
+    show_parents: bool = True,
+    show_main: bool = True,
+) -> tuple[float, int]:
+    """Python equivalent of EFD parcel invoice B3 (Price to EFD) and B6 (qty)."""
+    rows = db.query_parcel_billing_rows_full(
+        conn,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+    )
+    adder = max(0.0, float(efd_parcel_fee or 0.0))
+    billed = 0.0
+    n = 0
+    for r in rows:
+        n += 1
+        bill = r["billing_amount"] if "billing_amount" in r.keys() else None
+        if bill is None:
+            continue
+        try:
+            billed += round(float(bill), 2)
+        except (TypeError, ValueError):
+            pass
+    return round(billed + n * adder, 2), n
+
+
+def fill_postage_invoice_worksheet(
+    ws,
+    conn: sqlite3.Connection,
+    parent_number: int,
+    start_date: str,
+    end_date: str,
+    *,
+    discount: float = 0.10,
+    customer_number: int | None = None,
+    show_parents: bool = True,
+    show_main: bool = True,
+    remove_zeros: bool = False,
+    hide_costs: bool = False,
+    hide_savings: bool = False,
+    set_sheet_title: str | None = None,
+    sheet_idx: int = 1,
+    empty_invoice_if_no_data: bool = False,
+) -> bool:
+    """
+    Write postage invoice layout onto an existing worksheet.
+
+    Returns True when a full invoice was written; False when only a no-data message
+    was written (standalone export). When ``empty_invoice_if_no_data`` is True, writes
+    a zeroed invoice layout so cross-sheet summary formulas still resolve.
+    """
+    data = collect_postage_invoice_data(
+        conn,
+        parent_number,
+        start_date,
+        end_date,
+        discount=discount,
+        customer_number=customer_number,
+        show_parents=show_parents,
+        show_main=show_main,
+        remove_zeros=remove_zeros,
+    )
+
     if set_sheet_title is not None:
         ws.title = set_sheet_title[:31]
 
-    if not has_postage and not empty_invoice_if_no_data:
+    if not data["has_postage"] and not empty_invoice_if_no_data:
         ws["A1"] = "No postage data in range for this parent."
         return False
-
-    if not has_postage:
-        weight_data: dict[int, dict[str, Any]] = {}
-        other_pieces = 0
-        other_cost = 0.0
-        range_total_pieces = 0
-        range_total_retail = 0.0
-        children: list = []
-    else:
-        efd_cls = db.INVOICE_EFD_FLAT_MAIL_CLASS
-        weight_data = {}
-        for row in cur.execute(
-            f"""
-            SELECT CAST(ROUND(p.weight_oz) AS INTEGER) AS woz,
-                   SUM(CASE WHEN p.mail_class = '{efd_cls}' THEN p.pieces ELSE 0 END) AS efd_pieces,
-                   SUM(CASE WHEN p.mail_class <> '{efd_cls}' THEN p.pieces ELSE 0 END) AS reject_pieces,
-                   SUM(p.total_cost) AS cost
-            FROM postage_data p
-            JOIN customers c ON p.account_code = c.customer_number
-            WHERE {scope_range_sql}
-              AND CAST(ROUND(p.weight_oz) AS INTEGER) BETWEEN 1 AND 13
-              AND p.mail_class IN {POSTAGE_INVOICE_FLAT_MAIL_SQL_IN}
-            GROUP BY CAST(ROUND(p.weight_oz) AS INTEGER)
-            """,
-            scope_range_params,
-        ):
-            woz = int(row["woz"] or 0)
-            if not (1 <= woz <= 13):
-                continue
-            efd_pc = int(row["efd_pieces"] or 0)
-            rej_pc = int(row["reject_pieces"] or 0)
-            tc = float(row["cost"] or 0.0)
-            if woz not in weight_data:
-                weight_data[woz] = {
-                    "efd_pieces": 0,
-                    "reject_pieces": 0,
-                    "pieces": 0,
-                    "cost": 0.0,
-                }
-            weight_data[woz]["efd_pieces"] += efd_pc
-            weight_data[woz]["reject_pieces"] += rej_pc
-            weight_data[woz]["pieces"] += efd_pc + rej_pc
-            weight_data[woz]["cost"] += tc
-
-        other_row = cur.execute(
-            f"""
-            SELECT COALESCE(SUM(p.pieces), 0) AS pieces,
-                   COALESCE(SUM(p.total_cost), 0) AS cost
-            FROM postage_data p
-            JOIN customers c ON p.account_code = c.customer_number
-            WHERE {scope_range_sql}
-              AND (p.weight_oz IS NULL OR p.weight_oz <= 13)
-              AND (
-                (p.mail_class IS NULL OR p.mail_class NOT IN {POSTAGE_INVOICE_FLAT_MAIL_SQL_IN})
-                OR (
-                  p.mail_class IN {POSTAGE_INVOICE_FLAT_MAIL_SQL_IN}
-                  AND (p.weight_oz IS NULL OR p.weight_oz < 1)
-                )
-              )
-            """,
-            scope_range_params,
-        ).fetchone()
-        other_pieces = int(other_row["pieces"] or 0)
-        other_cost = float(other_row["cost"] or 0.0)
-
-        range_totals = db.query_postage(
-            conn,
-            start_date,
-            end_date,
-            parent_number,
-            customer_number,
-            show_parents,
-            show_main,
-            consolidate=False,
-            remove_zeros=remove_zeros,
-            hide_costs=False,
-        )
-        range_total_pieces = int(range_totals["total_pieces"] or 0)
-        range_total_retail = float(range_totals.get("total_retail_cost") or 0.0)
-
-        rejects_by_day = db.query_total_presort_reject_counts_by_day_for_invoice(
-            conn,
-            start_date,
-            end_date,
-            parent_number,
-            customer_number,
-            show_parents,
-            show_main,
-        )
-        ws3_alloc, ws3_by_oz, _ws3_by_dept = _allocate_presort_rejects_by_day_efd_only(
-            cur,
-            scope_range_sql,
-            list(scope_range_params),
-            rejects_by_day=rejects_by_day,
-        )
-        for oz, wc in ws3_by_oz.items():
-            if int(wc or 0) <= 0:
-                continue
-            if oz not in weight_data:
-                weight_data[oz] = {
-                    "efd_pieces": 0,
-                    "reject_pieces": 0,
-                    "pieces": 0,
-                    "cost": 0.0,
-                }
-            weight_data[oz]["ws3_pieces"] = int(wc)
-
-        children = _cost_centers_flats_range(
-            cur,
-            scope_range_sql,
-            list(scope_range_params),
-            parent_number,
-            customer_number,
-            rates,
-            discount,
-            ws3_by_oz=ws3_by_oz,
-            ws3_alloc=ws3_alloc,
-            remove_zeros=remove_zeros,
-        )
 
     period_end = datetime.strptime(end_date, "%Y-%m-%d")
     _write_invoice_sheet(
@@ -831,16 +939,16 @@ def fill_postage_invoice_worksheet(
         start_date,
         end_date,
         parent_number,
-        parent_name,
-        contact,
-        rates,
-        weight_data,
-        children,
+        data["parent_name"],
+        data["contact"],
+        data["rates"],
+        data["weight_data"],
+        data["children"],
         discount,
-        other_pieces,
-        other_cost,
-        range_total_pieces,
-        range_total_retail=range_total_retail,
+        data["other_pieces"],
+        data["other_cost"],
+        data["range_total_pieces"],
+        range_total_retail=data["range_total_retail"],
         hide_costs=hide_costs,
         hide_savings=hide_savings,
     )
@@ -3314,8 +3422,8 @@ def save_efd_weekly_bundle(
     hide_savings: bool = False,
 ) -> dict[str, Any]:
     """
-    Generate all 10 EFD weekly bundle reports and save under
-    ``PostageReports/Weekly EFD {end-date}/``.
+    Generate all 13 EFD weekly bundle reports (10 Excel + 3 Lineage PDFs)
+    and save under ``PostageReports/Weekly EFD {end-date}/``.
     """
     out_dir = efd_weekly_bundle_output_dir(end_date)
     folder_relative = f"PostageReports/{efd_weekly_bundle_folder_name(end_date)}"
@@ -3427,6 +3535,26 @@ def save_efd_weekly_bundle(
             saved.append(name)
         except Exception as e:
             failed.append({"label": f"Parcel invoice ({summary_label})", "error": str(e)})
+
+    import invoice_pdf
+
+    for pn, summary_label in _EFD_WEEKLY_ACCOUNTS:
+        try:
+            temp = invoice_pdf.export_efd_lineage_invoice_pdf(
+                pn,
+                start_date,
+                end_date,
+                discount=float(discount),
+                efd_parcel_fee=float(efd_parcel_fee),
+                show_parents=show_parents,
+                show_main=show_main,
+                remove_zeros=remove_zeros,
+            )
+            name = invoice_pdf.efd_lineage_invoice_filename(summary_label, end_date)
+            _save_temp_export(temp, out_dir, name)
+            saved.append(name)
+        except Exception as e:
+            failed.append({"label": f"Lineage invoice PDF ({summary_label})", "error": str(e)})
 
     return {
         "folder": str(out_dir.resolve()),

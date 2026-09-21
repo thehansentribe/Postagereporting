@@ -394,6 +394,84 @@ def test_parse_ws3_xlsx_negative_rejected_clamped_to_zero(tmp_path):
     assert rows[0]["pcs_rejected"] == 0
 
 
+def test_parse_ws3_xlsx_shifted_columns_imports_rate_rows(tmp_path):
+    """Sep-14-style NetSort layout: profile in B, rate in X, postage/pieces further right."""
+    wb = Workbook()
+    ws = wb.active
+    ws["BB8"] = "Mail ID :"
+    ws["BA10"] = "Mail ID:"
+    ws["BI10"] = "091426_F"
+    ws.cell(row=12, column=2, value="000035 Americo Metered Flats 1.025")
+    ws.cell(row=12, column=24, value="ThreeDigitAuto")
+    ws.cell(row=12, column=44, value="1.259")
+    ws.cell(row=12, column=57, value="1.025")
+    ws.cell(row=12, column=70, value="3")
+    ws.cell(row=12, column=72, value="3")
+    ws.cell(row=13, column=24, value="MXDAuto")
+    ws.cell(row=13, column=44, value="7.900")
+    ws.cell(row=13, column=57, value="5.125")
+    ws.cell(row=13, column=70, value="5")
+    ws.cell(row=13, column=72, value="5")
+    p = tmp_path / "shifted.xlsx"
+    wb.save(p)
+    wb.close()
+
+    mid, _, customers, rows = ws3.parse_ws3_xlsx(str(p))
+    assert mid == "091426_F"
+    assert customers.get("000035") == "Americo Metered Flats 1.025"
+    assert len(rows) == 2
+    by_type = {r["rate_type"]: r for r in rows}
+    assert by_type["ThreeDigitAuto"]["num_pieces"] == 3
+    assert by_type["ThreeDigitAuto"]["postage_claimed"] == 1.259
+    assert by_type["ThreeDigitAuto"]["postage_applied"] == 1.025
+    assert by_type["MXDAuto"]["num_pieces"] == 5
+    assert all(r["customer_code"] == "000035" for r in rows)
+
+
+def test_process_ws3_shifted_layout_imports_not_empty_run(monkeypatch, tmp_path):
+    db_path = tmp_path / "t.db"
+    monkeypatch.setattr(dbmod, "DB_PATH", db_path)
+    dbmod.init_db()
+
+    wb = Workbook()
+    ws = wb.active
+    ws["BA12"] = "Mail ID:"
+    ws["BI12"] = "091426_F"
+    ws.cell(row=20, column=2, value="000035 Americo Metered Flats 1.025")
+    ws.cell(row=20, column=24, value="ThreeDigitAuto")
+    ws.cell(row=20, column=44, value="1.259")
+    ws.cell(row=20, column=57, value="1.025")
+    ws.cell(row=20, column=70, value="1")
+    ws.cell(row=20, column=72, value="1")
+    p = tmp_path / "WS3_FCFL_CustomerMailDetail(101).xlsx"
+    wb.save(p)
+    wb.close()
+
+    out = ws3.process_ws3_mail_detail_file(str(p), db_path)
+    assert out.get("skipped") is False
+    assert out.get("mail_date") == "2026-09-14"
+    assert out.get("rows_imported", 0) >= 1
+
+
+def test_process_ws3_backup_mail_id_without_rows_raises(monkeypatch, tmp_path):
+    db_path = tmp_path / "t.db"
+    monkeypatch.setattr(dbmod, "DB_PATH", db_path)
+    dbmod.init_db()
+
+    wb = Workbook()
+    ws = wb.active
+    ws["BA8"] = "Mail ID:"
+    ws["BI8"] = None
+    ws["BA12"] = "Mail ID:"
+    ws["BI12"] = "091426_F"
+    p = tmp_path / "empty_body.xlsx"
+    wb.save(p)
+    wb.close()
+
+    with pytest.raises(ValueError, match="no parseable rate rows"):
+        ws3.process_ws3_mail_detail_file(str(p), db_path)
+
+
 def test_list_ws3_assignment_accounts_parent_vs_main(monkeypatch):
     """Parent = has children; main = no customers use this number as parent_number."""
     with tempfile.TemporaryDirectory() as td:

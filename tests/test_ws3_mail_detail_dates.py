@@ -42,7 +42,37 @@ def test_read_bi8_round_trip(tmp_path: Path):
     wb.close()
 
     assert ws3_mail_detail.read_bi8_mail_id(str(p)) == "040626_F"
+    assert ws3_mail_detail.read_ws3_mail_id(str(p)) == "040626_F"
     assert ws3_mail_detail.read_mail_date_from_bi8(str(p)) == "2026-04-06"
+
+
+def test_read_ws3_mail_id_bi8_wins_over_later_cell(tmp_path: Path):
+    wb = Workbook()
+    ws = wb.active
+    ws["BI8"] = "040626_F"
+    ws["BA62"] = "Mail ID:"
+    ws["BI62"] = "091426_F"
+    p = tmp_path / "both.xlsx"
+    wb.save(p)
+    wb.close()
+
+    assert ws3_mail_detail.read_ws3_mail_id(str(p)) == "040626_F"
+    assert ws3_mail_detail.read_mail_date_from_bi8(str(p)) == "2026-04-06"
+
+
+def test_read_ws3_mail_id_falls_back_to_labeled_row(tmp_path: Path):
+    wb = Workbook()
+    ws = wb.active
+    ws["BB8"] = "Mail ID :"
+    ws["BA62"] = "Mail ID:"
+    ws["BI62"] = "091426_F"
+    p = tmp_path / "backup.xlsx"
+    wb.save(p)
+    wb.close()
+
+    assert ws3_mail_detail.read_bi8_mail_id(str(p)) is None
+    assert ws3_mail_detail.read_ws3_mail_id(str(p)) == "091426_F"
+    assert ws3_mail_detail.read_mail_date_from_bi8(str(p)) == "2026-09-14"
 
 
 def test_process_ws3_uses_bi8_mail_date(monkeypatch, tmp_path: Path):
@@ -75,6 +105,65 @@ def test_process_ws3_uses_bi8_mail_date(monkeypatch, tmp_path: Path):
             assert row["mail_date"] == "2026-04-06"
         finally:
             conn.close()
+
+
+def test_process_ws3_empty_bi8_uses_later_mail_id(monkeypatch, tmp_path: Path):
+    wb = Workbook()
+    ws = wb.active
+    ws["BB8"] = "Mail ID :"
+    ws["BA10"] = "Mail ID:"
+    ws["BI10"] = "091426_F"
+    ws.cell(row=12, column=2, value="000035 Americo Metered Flats 1.025")
+    ws.cell(row=12, column=24, value="ThreeDigitAuto")
+    ws.cell(row=12, column=44, value="1.259")
+    ws.cell(row=12, column=57, value="1.025")
+    ws.cell(row=12, column=70, value="1")
+    ws.cell(row=12, column=72, value="1")
+    xlsx = tmp_path / "ws3_backup.xlsx"
+    wb.save(xlsx)
+    wb.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        dbp = Path(td) / "t.db"
+        monkeypatch.setattr(dbmod, "DB_PATH", dbp)
+        dbmod.init_db()
+
+        dest = Path(td) / f"WS3_FCFL_CustomerMailDetail_test_{uuid.uuid4().hex}.xlsx"
+        dest.write_bytes(xlsx.read_bytes())
+
+        out = ws3_mail_detail.process_ws3_mail_detail_file(str(dest), dbp)
+        assert out.get("skipped") is False
+        assert out.get("mail_date") == "2026-09-14"
+        assert out.get("mail_id") == "091426_F"
+        assert out.get("rows_imported", 0) >= 1
+
+        conn = dbmod.get_connection()
+        try:
+            row = conn.execute(
+                "SELECT mail_date, mail_id FROM ws3_mail_runs ORDER BY run_id DESC LIMIT 1"
+            ).fetchone()
+            assert row["mail_date"] == "2026-09-14"
+            assert row["mail_id"] == "091426_F"
+        finally:
+            conn.close()
+
+
+def test_process_ws3_no_mail_id_anywhere_raises(monkeypatch, tmp_path: Path):
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = "Customer Mail Details"
+    xlsx = tmp_path / "ws3_none.xlsx"
+    wb.save(xlsx)
+    wb.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        dbp = Path(td) / "t.db"
+        monkeypatch.setattr(dbmod, "DB_PATH", dbp)
+        dbmod.init_db()
+        dest = Path(td) / "WS3_FCFL_CustomerMailDetail_none.xlsx"
+        dest.write_bytes(xlsx.read_bytes())
+        with pytest.raises(ValueError, match="Cannot determine WS3 mail date"):
+            ws3_mail_detail.process_ws3_mail_detail_file(str(dest), dbp)
 
 
 def test_integration_sample_file_if_present(monkeypatch, tmp_path: Path):

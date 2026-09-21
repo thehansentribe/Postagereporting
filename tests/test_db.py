@@ -758,6 +758,33 @@ def test_compute_parcel_report_af_hm_uses_customer_master_name_not_billing(monke
     assert s["customers"][0]["name"] == "Master Name From Customers"
 
 
+def test_dashboard_row_date_label_single_day_not_combined():
+    assert (
+        dbmod._dashboard_row_date_label(
+            None, consolidate=True, start_date="2026-08-21", end_date="2026-08-21"
+        )
+        == "2026-08-21"
+    )
+    assert (
+        dbmod._dashboard_row_date_label(
+            "COMBINED", consolidate=True, start_date="2026-08-21", end_date="2026-08-21"
+        )
+        == "2026-08-21"
+    )
+    assert (
+        dbmod._dashboard_row_date_label(
+            None, consolidate=True, start_date="2026-08-01", end_date="2026-08-21"
+        )
+        == "Combined"
+    )
+    assert (
+        dbmod._dashboard_row_date_label(
+            "2026-08-10", consolidate=False, start_date="2026-08-01", end_date="2026-08-21"
+        )
+        == "2026-08-10"
+    )
+
+
 def test_postage_row_edit_preview_and_apply_merge(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "postage_edit.db"

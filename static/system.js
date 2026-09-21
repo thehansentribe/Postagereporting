@@ -13,6 +13,16 @@
     el.classList.toggle("hidden", !msg);
   }
 
+  function showBackupStatus(msg, kind) {
+    const el = $("backupStatus");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.classList.toggle("hidden", !msg);
+    el.classList.remove("is-loading", "is-success", "is-error");
+    if (kind) el.classList.add(`is-${kind}`);
+    if (msg) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
   function escapeHtml(s) {
     return String(s)
       .replace(/&/g, "&amp;")
@@ -834,16 +844,62 @@
     }
   });
 
+  function filenameFromContentDisposition(cd) {
+    if (!cd) return null;
+    const mStar = cd.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    if (mStar) return decodeURIComponent(mStar[1].replace(/["']/g, "").trim());
+    const m = cd.match(/filename\s*=\s*("?)([^";\n]+)\1/i);
+    return m ? m[2].trim() : null;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
   // --- Backup & Restore ------------------------------------------------------
   const btnDownloadBackup = $("btnDownloadBackup");
+  const btnDownloadBackupLabel = btnDownloadBackup ? btnDownloadBackup.textContent : "Download backup";
   if (btnDownloadBackup) {
-    btnDownloadBackup.addEventListener("click", () => {
+    btnDownloadBackup.addEventListener("click", async () => {
       showError("");
+      showBanner("");
       const includeArchives = $("backupIncludeArchives");
       const flag = includeArchives && includeArchives.checked ? "1" : "0";
-      showBanner("Preparing backup… the download will start shortly.");
-      // Let the browser handle the download (backups can be large).
-      window.location.href = `/api/system/backup?include_archives=${flag}`;
+      const withArchives = flag === "1";
+      showBackupStatus(
+        withArchives
+          ? "Building backup zip (including archives — this may take up to a minute)…"
+          : "Building backup zip…",
+        "loading"
+      );
+      btnDownloadBackup.disabled = true;
+      btnDownloadBackup.textContent = "Preparing backup…";
+      try {
+        const r = await fetch(`/api/system/backup?include_archives=${flag}`);
+        if (!r.ok) {
+          const j = await r.json().catch(() => ({}));
+          throw new Error(j.error || `Backup failed (${r.status})`);
+        }
+        const blob = await r.blob();
+        const name =
+          filenameFromContentDisposition(r.headers.get("Content-Disposition") || "") ||
+          `postage-backup-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.zip`;
+        triggerBlobDownload(blob, name);
+        const mb = (blob.size / (1024 * 1024)).toFixed(1);
+        showBackupStatus(
+          `Backup saved: ${name} (${mb} MB). Check your Downloads folder.`,
+          "success"
+        );
+      } catch (e) {
+        showBackupStatus(String(e.message || e), "error");
+      } finally {
+        btnDownloadBackup.disabled = false;
+        btnDownloadBackup.textContent = btnDownloadBackupLabel;
+      }
     });
   }
 
@@ -851,10 +907,11 @@
   if (btnRestoreBackup) {
     btnRestoreBackup.addEventListener("click", async () => {
       showError("");
+      showBanner("");
       const fileEl = $("restoreFile");
       const file = fileEl && fileEl.files && fileEl.files[0] ? fileEl.files[0] : null;
       if (!file) {
-        showError("Choose a backup .zip file to restore.");
+        showBackupStatus("Choose a backup .zip file to restore.", "error");
         return;
       }
       const ok = window.confirm(
@@ -863,20 +920,23 @@
           "postage.db.bak-restore-* file first."
       );
       if (!ok) return;
-      showBanner("Uploading and validating backup…");
+      showBackupStatus("Uploading and validating backup…", "loading");
+      btnRestoreBackup.disabled = true;
       const fd = new FormData();
       fd.append("file", file, file.name);
       try {
         const r = await fetch("/api/system/restore", { method: "POST", body: fd });
         const j = await r.json();
         if (!r.ok) throw new Error(j.error || "Restore failed");
-        showBanner(
-          "Backup staged successfully. Restart the app (or the Windows service) to apply the restored data."
+        showBackupStatus(
+          "Backup staged successfully. Restart the app to apply the restored data.",
+          "success"
         );
         if (fileEl) fileEl.value = "";
       } catch (e) {
-        showBanner("");
-        showError(String(e.message || e));
+        showBackupStatus(String(e.message || e), "error");
+      } finally {
+        btnRestoreBackup.disabled = false;
       }
     });
   }

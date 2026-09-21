@@ -11,8 +11,12 @@
     lastProfitFlats: { key: null, payload: null },
     /** Selected Postage row key for edit workflow */
     selectedPostage: null,
+    /** Sorted postage rows last rendered (for data-idx lookup) */
+    postageTableRows: [],
     /** Selected Parcels row key for edit workflow */
     selectedParcel: null,
+    /** Sorted parcel rows last rendered (for data-idx lookup) */
+    parcelTableRows: [],
     sortPostage: { key: "date", dir: 1 },
     sortParcel: { key: "date", dir: 1 },
     consolidatedDefaultsTouched: { removeZeros: false },
@@ -797,6 +801,160 @@
     URL.revokeObjectURL(a.href);
   }
 
+  function toolbarSingleDayIso() {
+    const start = ($("startDate") && $("startDate").value) || "";
+    const end = ($("endDate") && $("endDate").value) || "";
+    return start && start === end ? start : "";
+  }
+
+  /** Combined on a 1-day load is that calendar day; otherwise keep the row date. */
+  function effectiveEditDate(rowDate) {
+    const d = rowDate == null ? "" : String(rowDate);
+    if (d && d !== "Combined") return d;
+    return toolbarSingleDayIso() || d;
+  }
+
+  function isMultiDayCombined(rowDate) {
+    return String(rowDate || "") === "Combined" && !toolbarSingleDayIso();
+  }
+
+  function setPostageEditHint(msg) {
+    const el = $("postageEditHint");
+    if (el) el.textContent = msg;
+  }
+
+  function setParcelEditHint(msg) {
+    const el = $("parcelEditHint");
+    if (el) el.textContent = msg;
+  }
+
+  function postageBlockReason(row) {
+    const mc = String(row.mail_class || "");
+    if (mc === "Presort rejects" || mc === "Rejects") {
+      return "Presort rejects are not editable.";
+    }
+    if (isMultiDayCombined(row.date)) {
+      return 'Turn off "Consolidate Date & Mailclass", then Load All, to edit a specific day.';
+    }
+    if (!row.mail_class) return "This row cannot be edited (missing mail class).";
+    if (row.child_number == null || row.child_number === "") {
+      return "This row cannot be edited (missing account number).";
+    }
+    return "";
+  }
+
+  function parcelBlockReason(row) {
+    if ($("hideParcelZones")?.checked) {
+      return 'Disable "Hide Zones" to edit a specific zone row.';
+    }
+    if (isMultiDayCombined(row.date)) {
+      return 'Turn off "Consolidate Date & Mailclass", then Load All, to edit a specific day.';
+    }
+    if (!row.mail_class) return "This row cannot be edited (missing mail class).";
+    if (row.child_number == null || row.child_number === "") {
+      return "This row cannot be edited (missing account number).";
+    }
+    return "";
+  }
+
+  function clearRowSelected(container) {
+    if (!container) return;
+    container.querySelectorAll("tbody tr.row-selected").forEach((el) => el.classList.remove("row-selected"));
+  }
+
+  function bindPostageTableClicks(container) {
+    if (!container || container.dataset.rowEditBound === "1") return;
+    container.dataset.rowEditBound = "1";
+    container.addEventListener("click", (ev) => {
+      const th = ev.target.closest("thead th[data-key]");
+      if (th && container.contains(th)) {
+        const key = th.getAttribute("data-key");
+        if (state.sortPostage.key === key) state.sortPostage.dir *= -1;
+        else {
+          state.sortPostage.key = key;
+          state.sortPostage.dir = 1;
+        }
+        if (state.postageData) buildPostageTableFixed(container, state.postageData);
+        return;
+      }
+      const tr = ev.target.closest("tbody tr[data-idx]");
+      if (!tr || !container.contains(tr)) return;
+      const idx = parseInt(tr.getAttribute("data-idx"), 10);
+      const row = (state.postageTableRows || [])[idx];
+      if (!row) return;
+      const reason = postageBlockReason(row);
+      if (reason) {
+        state.selectedPostage = null;
+        if ($("btnEditPostage")) $("btnEditPostage").disabled = true;
+        clearRowSelected(container);
+        setPostageEditHint(reason);
+        return;
+      }
+      state.selectedPostage = {
+        date: row.date,
+        child_number: row.child_number,
+        mail_class: row.mail_class,
+      };
+      if ($("btnEditPostage")) $("btnEditPostage").disabled = false;
+      clearRowSelected(container);
+      tr.classList.add("row-selected");
+      setPostageEditHint("Row selected. Click Edit selected row (or double-click) to edit transactions.");
+    });
+    container.addEventListener("dblclick", (ev) => {
+      const tr = ev.target.closest("tbody tr[data-idx]");
+      if (!tr || !container.contains(tr)) return;
+      if ($("btnEditPostage")?.disabled) return;
+      openPostageEdit();
+    });
+  }
+
+  function bindParcelTableClicks(container) {
+    if (!container || container.dataset.rowEditBound === "1") return;
+    container.dataset.rowEditBound = "1";
+    container.addEventListener("click", (ev) => {
+      const th = ev.target.closest("thead th[data-key]");
+      if (th && container.contains(th)) {
+        const key = th.getAttribute("data-key");
+        if (state.sortParcel.key === key) state.sortParcel.dir *= -1;
+        else {
+          state.sortParcel.key = key;
+          state.sortParcel.dir = 1;
+        }
+        if (state.parcelData) buildParcelTable(container, state.parcelData);
+        return;
+      }
+      const tr = ev.target.closest("tbody tr[data-idx]");
+      if (!tr || !container.contains(tr)) return;
+      const idx = parseInt(tr.getAttribute("data-idx"), 10);
+      const row = (state.parcelTableRows || [])[idx];
+      if (!row) return;
+      const reason = parcelBlockReason(row);
+      if (reason) {
+        state.selectedParcel = null;
+        if ($("btnEditParcel")) $("btnEditParcel").disabled = true;
+        clearRowSelected(container);
+        setParcelEditHint(reason);
+        return;
+      }
+      state.selectedParcel = {
+        date: row.date,
+        child_number: row.child_number,
+        mail_class: row.mail_class,
+        zone: row.zone != null ? String(row.zone) : "",
+      };
+      if ($("btnEditParcel")) $("btnEditParcel").disabled = false;
+      clearRowSelected(container);
+      tr.classList.add("row-selected");
+      setParcelEditHint("Row selected. Click Edit selected row (or double-click) to edit transactions.");
+    });
+    container.addEventListener("dblclick", (ev) => {
+      const tr = ev.target.closest("tbody tr[data-idx]");
+      if (!tr || !container.contains(tr)) return;
+      if ($("btnEditParcel")?.disabled) return;
+      openParcelEdit();
+    });
+  }
+
   function buildPostageTableFixed(container, data) {
     const hideCosts = $("hideCosts").checked;
     const hideCustomerNumbers = $("hideCustomerNumbers")?.checked ?? true;
@@ -811,6 +969,7 @@
       savings: (Number(r.total_qty) || 0) * discount,
     }));
     const rows = sortRows(rowsWithSavings, state.sortPostage.key, state.sortPostage.dir);
+    state.postageTableRows = rows;
 
     const nSticky = stickyWidths.length;
     let html = "<table class='data-table'><thead><tr>";
@@ -832,7 +991,7 @@
     if (!rows.length) {
       html += `<tr><td colspan="${headers.length}" class="empty-state">No data found for the selected date range and filters.</td></tr>`;
     } else {
-      rows.forEach((row) => {
+      rows.forEach((row, idx) => {
         const rowKey = {
           date: row.date,
           child_number: row.child_number,
@@ -844,7 +1003,7 @@
           String(state.selectedPostage.child_number) === String(rowKey.child_number) &&
           state.selectedPostage.mail_class === rowKey.mail_class;
         const trCls = isSel ? " class='row-selected'" : "";
-        html += `<tr${trCls} data-date="${escapeHtml(row.date)}" data-child-number="${escapeHtml(
+        html += `<tr${trCls} data-idx="${idx}" data-date="${escapeHtml(row.date)}" data-child-number="${escapeHtml(
           String(row.child_number ?? "")
         )}" data-mail-class="${escapeHtml(row.mail_class || "")}">`;
         headerKeys.forEach((k, i) => {
@@ -871,34 +1030,7 @@
     }
     html += "</tbody></table>";
     container.innerHTML = html;
-
-    container.querySelectorAll("tbody tr[data-date]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        const date = tr.getAttribute("data-date") || "";
-        const childNumRaw = tr.getAttribute("data-child-number") || "";
-        const mailClass = tr.getAttribute("data-mail-class") || "";
-        if (!date || date === "Combined") return;
-        if (mailClass === "Presort rejects" || mailClass === "Rejects") return;
-        const cn = parseInt(childNumRaw, 10);
-        if (Number.isNaN(cn) || !mailClass) return;
-        state.selectedPostage = { date, child_number: cn, mail_class: mailClass };
-        const btn = $("btnEditPostage");
-        if (btn) btn.disabled = false;
-        buildPostageTableFixed(container, data);
-      });
-    });
-
-    container.querySelectorAll("thead th[data-key]").forEach((th) => {
-      th.addEventListener("click", () => {
-        const key = th.getAttribute("data-key");
-        if (state.sortPostage.key === key) state.sortPostage.dir *= -1;
-        else {
-          state.sortPostage.key = key;
-          state.sortPostage.dir = 1;
-        }
-        buildPostageTableFixed(container, data);
-      });
-    });
+    bindPostageTableClicks(container);
   }
 
   function fmtCellMoney(v) {
@@ -976,6 +1108,7 @@
       ? aggregateParcelRowsForCsv(data.rows || [])
       : data.rows || [];
     const rows = sortRows(sourceRows, state.sortParcel.key, state.sortParcel.dir);
+    state.parcelTableRows = rows;
 
     const nParcSticky = stickyWidths.length;
     let html = "<table class='data-table'><thead><tr>";
@@ -997,7 +1130,7 @@
     if (!rows.length) {
       html += `<tr><td colspan="${headers.length}" class="empty-state">No data found for the selected date range and filters.</td></tr>`;
     } else {
-      rows.forEach((row) => {
+      rows.forEach((row, idx) => {
         const rowKey = {
           date: row.date,
           child_number: row.child_number,
@@ -1012,7 +1145,7 @@
           state.selectedParcel.mail_class === rowKey.mail_class &&
           state.selectedParcel.zone === rowKey.zone;
         const trCls = isSel ? " class='row-selected'" : "";
-        html += `<tr${trCls} data-date="${escapeHtml(row.date)}" data-child-number="${escapeHtml(
+        html += `<tr${trCls} data-idx="${idx}" data-date="${escapeHtml(row.date)}" data-child-number="${escapeHtml(
           String(row.child_number ?? "")
         )}" data-mail-class="${escapeHtml(row.mail_class || "")}" data-zone="${escapeHtml(
           rowKey.zone
@@ -1040,35 +1173,7 @@
     }
     html += "</tbody></table>";
     container.innerHTML = html;
-
-    container.querySelectorAll("tbody tr[data-date]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        if ($("hideParcelZones")?.checked) return;
-        const date = tr.getAttribute("data-date") || "";
-        const childNumRaw = tr.getAttribute("data-child-number") || "";
-        const mailClass = tr.getAttribute("data-mail-class") || "";
-        const zone = tr.getAttribute("data-zone") || "";
-        if (!date || date === "Combined") return;
-        const cn = parseInt(childNumRaw, 10);
-        if (Number.isNaN(cn) || !mailClass) return;
-        state.selectedParcel = { date, child_number: cn, mail_class: mailClass, zone };
-        const btn = $("btnEditParcel");
-        if (btn) btn.disabled = false;
-        buildParcelTable(container, data);
-      });
-    });
-
-    container.querySelectorAll("thead th[data-key]").forEach((th) => {
-      th.addEventListener("click", () => {
-        const key = th.getAttribute("data-key");
-        if (state.sortParcel.key === key) state.sortParcel.dir *= -1;
-        else {
-          state.sortParcel.key = key;
-          state.sortParcel.dir = 1;
-        }
-        buildParcelTable(container, data);
-      });
-    });
+    bindParcelTableClicks(container);
   }
 
   function accountRowLabel(row) {
@@ -1174,6 +1279,8 @@
     state.selectedParcel = null;
     if ($("btnEditPostage")) $("btnEditPostage").disabled = true;
     if ($("btnEditParcel")) $("btnEditParcel").disabled = true;
+    setPostageEditHint("Select a row to edit transactions.");
+    setParcelEditHint("Select a row to edit transactions.");
     const q = queryParams();
     $("spinPostage").classList.remove("hidden");
     $("spinParcels").classList.remove("hidden");
@@ -1305,14 +1412,58 @@
     }
   }
 
+  function parcelAnomalySummary(anomalies) {
+    const list = anomalies || [];
+    if (!list.length) return "";
+    if (list.length === 1 && list[0].message) return list[0].message;
+    const dates = [];
+    const seen = new Set();
+    list.forEach((a) => {
+      if (!a.mail_date || seen.has(a.mail_date)) return;
+      seen.add(a.mail_date);
+      dates.push(fmtDisplayDate(a.mail_date));
+    });
+    const dateBit = dates.length ? ` on ${dates.join(", ")}` : "";
+    return `${list.length} possible parcel account mix-ups${dateBit}`;
+  }
+
+  function updateParcelAnomalyNotice(anomalies) {
+    const el = $("parcelAnomalyNotice");
+    if (!el) return;
+    const list = anomalies || [];
+    if (!list.length) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.innerHTML = "";
+    const heading = document.createElement("strong");
+    heading.textContent =
+      list.length === 1
+        ? "Possible parcel account mix-up:"
+        : `Possible parcel account mix-ups (${list.length}):`;
+    el.appendChild(heading);
+    const ul = document.createElement("ul");
+    list.forEach((a) => {
+      const li = document.createElement("li");
+      li.textContent =
+        a.message ||
+        `${fmtDisplayDate(a.mail_date)}: ${a.piece_count} ${a.destination_state || ""} parcels on ${a.from_account}`;
+      ul.appendChild(li);
+    });
+    el.appendChild(ul);
+    el.classList.remove("hidden");
+  }
+
   function updateDailyReportsNotice(j) {
     const el = $("dailyReportsNotice");
     if (!el) return;
     const count = j.business_day_count || 0;
     const entry = (j.daily_reports || [])[0];
+    const anomalies = j.parcel_anomalies || [];
     if (count !== 1 || !entry) {
       el.classList.add("hidden");
-      el.classList.remove("generated", "pending");
+      el.classList.remove("generated", "pending", "alert");
       el.textContent = "";
       return;
     }
@@ -1326,7 +1477,13 @@
     const notesSuffix = notes.length
       ? ` (ran with exceptions - ${notes.join("; ")})`
       : "";
-    el.classList.remove("hidden", "generated", "pending");
+    el.classList.remove("hidden", "generated", "pending", "alert");
+    if (anomalies.length) {
+      // Readiness bar + parcel anomaly notice already carry the red alert.
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
     if (entry.complete) {
       el.classList.add("generated");
       el.textContent = `Daily report files generated for ${dateLabel} - saved to ${entry.folder_relative}${notesSuffix}`;
@@ -1339,6 +1496,7 @@
   async function refreshReportReadiness() {
     const dot = $("reportReadinessDot");
     const label = $("reportReadinessLabel");
+    const bar = $("reportReadinessBar");
     if (!dot || !label) return;
     try {
       const r = await fetch("/api/reports/readiness?" + queryParams().toString());
@@ -1346,20 +1504,36 @@
       if (!r.ok) throw new Error(j.error || "Readiness check failed");
 
       const count = j.business_day_count || 0;
+      const anomalies = j.parcel_anomalies || [];
+      const hasAnomaly = anomalies.length > 0;
       updateDailyReportsNotice(j);
+      updateParcelAnomalyNotice(anomalies);
+      if (bar) bar.classList.toggle("alert", hasAnomaly);
+      dot.classList.toggle("alert", hasAnomaly);
       if (count === 0) {
         dot.classList.remove("ready");
-        label.textContent = "No business days in this date range (weekends only).";
+        label.textContent = hasAnomaly
+          ? `Possible parcel mix-up: ${parcelAnomalySummary(anomalies)}`
+          : "No business days in this date range (weekends only).";
         return;
       }
 
       if (j.ready) {
-        dot.classList.add("ready");
         const rangeLabel = formatReadinessRangeLabel(j.start_date, j.end_date, count);
-        if (j.reports_created) {
-          label.textContent = `Reports created (${rangeLabel})`;
+        if (hasAnomaly) {
+          dot.classList.remove("ready");
+          label.textContent = j.reports_created
+            ? `Reports created, but parcel data looks off (${rangeLabel})`
+            : `Parcel data looks off (${rangeLabel})`;
         } else {
-          label.textContent = `All reports ready (${rangeLabel})`;
+          dot.classList.add("ready");
+          if (j.reports_created) {
+            label.textContent = `Reports created (${rangeLabel})`;
+          } else {
+            label.textContent = `All reports ready (${rangeLabel})`;
+          }
+        }
+        if (!j.reports_created) {
           autoCreateDailyReports(j.start_date, j.end_date);
         }
         return;
@@ -1377,18 +1551,23 @@
       if ((missing.ws3_presort || []).length) {
         parts.push(`WS3 presort (${formatMissingDates(missing.ws3_presort)})`);
       }
-      label.textContent = parts.length
+      const missingText = parts.length
         ? `Missing: ${parts.join("; ")}`
         : "Reports incomplete for this date range.";
+      label.textContent = hasAnomaly
+        ? `Possible parcel mix-up: ${parcelAnomalySummary(anomalies)}. ${missingText}`
+        : missingText;
     } catch {
-      dot.classList.remove("ready");
+      dot.classList.remove("ready", "alert");
+      if (bar) bar.classList.remove("alert");
       label.textContent = "Report readiness unavailable";
       const notice = $("dailyReportsNotice");
       if (notice) {
         notice.classList.add("hidden");
-        notice.classList.remove("generated", "pending");
+        notice.classList.remove("generated", "pending", "alert");
         notice.textContent = "";
       }
+      updateParcelAnomalyNotice([]);
     }
   }
 
@@ -1957,18 +2136,30 @@
 
   async function openPostageEdit() {
     const row = selectedPostageRowFromState();
-    if (!row) return;
-    if (row.date === "Combined" || $("consolidate")?.checked) {
-      alert('Disable "Consolidate Date & Mailclass" to edit a specific day.');
+    if (!row) {
+      alert("Select a postage row first.");
       return;
     }
-    $("postageEditContext").innerHTML = postageEditContextHtml(row);
+    const reason = postageBlockReason(row);
+    if (reason) {
+      setPostageEditHint(reason);
+      alert(reason);
+      return;
+    }
+    const fileDate = effectiveEditDate(row.date);
+    if (!fileDate || fileDate === "Combined") {
+      const msg = 'Turn off "Consolidate Date & Mailclass", then Load All, to edit a specific day.';
+      setPostageEditHint(msg);
+      alert(msg);
+      return;
+    }
+    $("postageEditContext").innerHTML = postageEditContextHtml({ ...row, date: fileDate });
     setPostageEditOpen(true);
     $("postageEditPreview")?.classList.add("hidden");
     if ($("btnApplyPostageEdit")) $("btnApplyPostageEdit").disabled = true;
     try {
       const p = new URLSearchParams();
-      p.set("file_date", row.date);
+      p.set("file_date", fileDate);
       p.set("account_code", String(row.child_number));
       p.set("mail_class", String(row.mail_class || ""));
       const r = await fetch("/api/postage/row-details?" + p.toString());
@@ -2001,14 +2192,17 @@
     const from = state.selectedPostage?.child_number;
     const to = $("postageEditAccount")?.value?.trim();
     const mc = state.selectedPostage?.mail_class;
-    const dt = state.selectedPostage?.date;
+    const dt = effectiveEditDate(state.selectedPostage?.date);
     const msg = `Notice: You are about to update ${s.source_rows || 0} underlying rows for ${dt} (${mc}) from account ${from} → ${to}. Updated: ${s.updated || 0}. Merged: ${s.merged || 0}.`;
     return escapeHtml(msg);
   }
 
   $("btnPreviewPostageEdit")?.addEventListener("click", async () => {
     const row = selectedPostageRowFromState();
-    if (!row) return;
+    if (!row) {
+      alert("Select a postage row first.");
+      return;
+    }
     const toRaw = $("postageEditAccount")?.value?.trim() || "";
     const to = parseInt(toRaw, 10);
     if (Number.isNaN(to)) {
@@ -2017,7 +2211,7 @@
     }
     const pieces_by_id = readPiecesByIdFromEditor();
     const payload = {
-      file_date: row.date,
+      file_date: effectiveEditDate(row.date),
       from_account_code: row.child_number,
       to_account_code: to,
       mail_class: row.mail_class,
@@ -2044,7 +2238,10 @@
 
   $("btnApplyPostageEdit")?.addEventListener("click", async () => {
     const row = selectedPostageRowFromState();
-    if (!row) return;
+    if (!row) {
+      alert("Select a postage row first.");
+      return;
+    }
     const toRaw = $("postageEditAccount")?.value?.trim() || "";
     const to = parseInt(toRaw, 10);
     if (Number.isNaN(to)) {
@@ -2053,7 +2250,7 @@
     }
     const pieces_by_id = readPiecesByIdFromEditor();
     const payload = {
-      file_date: row.date,
+      file_date: effectiveEditDate(row.date),
       from_account_code: row.child_number,
       to_account_code: to,
       mail_class: row.mail_class,
@@ -2159,22 +2356,30 @@
 
   async function openParcelEdit() {
     const row = selectedParcelRowFromState();
-    if (!row) return;
-    if ($("hideParcelZones")?.checked) {
-      alert('Disable "Hide Zones" to edit a specific zone row.');
+    if (!row) {
+      alert("Select a parcel row first.");
       return;
     }
-    if (row.date === "Combined" || $("consolidate")?.checked) {
-      alert('Disable "Consolidate Date & Mailclass" to edit a specific day.');
+    const reason = parcelBlockReason(row);
+    if (reason) {
+      setParcelEditHint(reason);
+      alert(reason);
       return;
     }
-    $("parcelEditContext").innerHTML = parcelEditContextHtml(row);
+    const billDate = effectiveEditDate(row.date);
+    if (!billDate || billDate === "Combined") {
+      const msg = 'Turn off "Consolidate Date & Mailclass", then Load All, to edit a specific day.';
+      setParcelEditHint(msg);
+      alert(msg);
+      return;
+    }
+    $("parcelEditContext").innerHTML = parcelEditContextHtml({ ...row, date: billDate });
     setParcelEditOpen(true);
     $("parcelEditPreview")?.classList.add("hidden");
     if ($("btnApplyParcelEdit")) $("btnApplyParcelEdit").disabled = true;
     try {
       const p = new URLSearchParams();
-      p.set("bill_date", row.date);
+      p.set("bill_date", billDate);
       p.set("account_code", String(row.child_number));
       p.set("mail_class", String(row.mail_class || ""));
       p.set("zone", row.zone != null ? String(row.zone) : "");
@@ -2209,14 +2414,17 @@
     const to = $("parcelEditAccount")?.value?.trim();
     const mc = state.selectedParcel?.mail_class;
     const z = state.selectedParcel?.zone;
-    const dt = state.selectedParcel?.date;
+    const dt = effectiveEditDate(state.selectedParcel?.date);
     const msg = `Notice: You are about to reassign ${s.updated || 0} piece(s) for ${dt} (${mc}, zone ${z || ""}) from account ${from} → ${to}. Source billing rows: ${s.source_rows || 0}.`;
     return escapeHtml(msg);
   }
 
   $("btnPreviewParcelEdit")?.addEventListener("click", async () => {
     const row = selectedParcelRowFromState();
-    if (!row) return;
+    if (!row) {
+      alert("Select a parcel row first.");
+      return;
+    }
     const toRaw = $("parcelEditAccount")?.value?.trim() || "";
     const to = parseInt(toRaw, 10);
     if (Number.isNaN(to)) {
@@ -2225,7 +2433,7 @@
     }
     const pieces_by_bucket = readPiecesByBucketFromEditor();
     const payload = {
-      bill_date: row.date,
+      bill_date: effectiveEditDate(row.date),
       from_account_code: row.child_number,
       to_account_code: to,
       mail_class: row.mail_class,
@@ -2253,7 +2461,10 @@
 
   $("btnApplyParcelEdit")?.addEventListener("click", async () => {
     const row = selectedParcelRowFromState();
-    if (!row) return;
+    if (!row) {
+      alert("Select a parcel row first.");
+      return;
+    }
     const toRaw = $("parcelEditAccount")?.value?.trim() || "";
     const to = parseInt(toRaw, 10);
     if (Number.isNaN(to)) {
@@ -2262,7 +2473,7 @@
     }
     const pieces_by_bucket = readPiecesByBucketFromEditor();
     const payload = {
-      bill_date: row.date,
+      bill_date: effectiveEditDate(row.date),
       from_account_code: row.child_number,
       to_account_code: to,
       mail_class: row.mail_class,
@@ -2347,6 +2558,7 @@
   function applyHideParcelZonesToUi() {
     state.selectedParcel = null;
     if ($("btnEditParcel")) $("btnEditParcel").disabled = true;
+    setParcelEditHint("Select a row to edit transactions.");
     if (state.parcelData) {
       renderParcelSummaryBar($("summaryParcels"), state.parcelData);
       buildParcelTable($("tableParcels"), state.parcelData);
@@ -2355,6 +2567,7 @@
   $("invoiceDiscount")?.addEventListener("input", refreshPostageFromDiscount);
   $("invoiceDiscount")?.addEventListener("change", refreshPostageFromDiscount);
   $("allocatePresortRejects")?.addEventListener("change", () => loadAll());
+  $("consolidate")?.addEventListener("change", () => loadAll());
   $("removeZeros")?.addEventListener("change", () => loadAll());
   $("hideCosts")?.addEventListener("change", applyHideCostsToUi);
   $("hideCustomerNumbers")?.addEventListener("change", applyHideCostsToUi);
@@ -2649,7 +2862,7 @@
   $("btnExportEfdWeeklyInvoice").addEventListener("click", async () => {
     const btn = $("btnExportEfdWeeklyInvoice");
     setExportLoading(btn, true);
-    const totalExpected = 10;
+    const totalExpected = 13;
     try {
       const r = await fetch("/api/export/efd-weekly-bundle", {
         method: "POST",

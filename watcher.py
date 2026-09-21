@@ -254,6 +254,10 @@ def generate_ready_daily_reports(window_days: int = 14) -> list[dict[str, Any]]:
     finally:
         conn.close()
 
+    for anom in readiness.get("parcel_anomalies") or []:
+        msg = anom.get("message") if isinstance(anom, dict) else anom
+        _log_line(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | ANOMALY | {msg}")
+
     generated: list[dict[str, Any]] = []
     for item in readiness.get("daily_reports", []):
         if not item.get("date"):
