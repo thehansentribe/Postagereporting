@@ -860,6 +860,176 @@
     URL.revokeObjectURL(a.href);
   }
 
+  // --- Closed dates ----------------------------------------------------------
+  function renderClosedDates(rows) {
+    const container = $("closedDatesTable");
+    if (!container) return;
+    if (!rows || !rows.length) {
+      container.innerHTML =
+        "<p class='empty-state'>No closed dates. Add holidays so those weekdays are not flagged as missing files.</p>";
+      return;
+    }
+    let html =
+      "<table class='data-table'><thead><tr><th>Date</th><th>Reason</th><th></th></tr></thead><tbody>";
+    for (const r of rows) {
+      html += "<tr>";
+      html += `<td>${escapeHtml(r.closed_date || "")}</td>`;
+      html += `<td>${escapeHtml(r.reason || "")}</td>`;
+      html += `<td><button type="button" class="btn btn-nav btn-closed-date-del" data-date="${escapeHtml(
+        r.closed_date || ""
+      )}">Remove</button></td>`;
+      html += "</tr>";
+    }
+    html += "</tbody></table>";
+    container.innerHTML = html;
+    container.querySelectorAll(".btn-closed-date-del").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const d = btn.getAttribute("data-date");
+        if (!d) return;
+        showError("");
+        try {
+          const r = await fetch(
+            `/api/system/closed-dates?date=${encodeURIComponent(d)}`,
+            { method: "DELETE" }
+          );
+          const j = await r.json();
+          if (!r.ok) throw new Error(j.error || "Remove failed");
+          renderClosedDates(j.closed_dates || []);
+          showBanner(`Removed closed date ${d}.`);
+        } catch (e) {
+          showError(String(e.message || e));
+        }
+      });
+    });
+  }
+
+  async function loadClosedDates() {
+    const container = $("closedDatesTable");
+    if (!container) return;
+    try {
+      const r = await fetch("/api/system/closed-dates");
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "Failed to load closed dates");
+      renderClosedDates(j.closed_dates || []);
+    } catch (e) {
+      showError(String(e.message || e));
+    }
+  }
+
+  const btnAddClosedDate = $("btnAddClosedDate");
+  if (btnAddClosedDate) {
+    btnAddClosedDate.addEventListener("click", async () => {
+      showError("");
+      showBanner("");
+      const d = ($("closedDateInput") && $("closedDateInput").value) || "";
+      const reason = ($("closedDateReason") && $("closedDateReason").value) || "";
+      if (!d) {
+        showError("Choose a closed date.");
+        return;
+      }
+      try {
+        const r = await fetch("/api/system/closed-dates", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ closed_date: d, reason }),
+        });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || "Add failed");
+        renderClosedDates(j.closed_dates || []);
+        showBanner(`Closed date ${d} saved.`);
+        if ($("closedDateReason")) $("closedDateReason").value = "";
+      } catch (e) {
+        showError(String(e.message || e));
+      }
+    });
+    loadClosedDates();
+  }
+
+  // --- WS3 off dates ---------------------------------------------------------
+  function renderWs3OffDates(rows) {
+    const container = $("ws3OffDatesTable");
+    if (!container) return;
+    if (!rows || !rows.length) {
+      container.innerHTML =
+        "<p class='empty-state'>No WS3-off dates. Add sorter-down days so WS3 is not flagged as missing.</p>";
+      return;
+    }
+    let html =
+      "<table class='data-table'><thead><tr><th>Date</th><th>Reason</th><th></th></tr></thead><tbody>";
+    for (const r of rows) {
+      html += "<tr>";
+      html += `<td>${escapeHtml(r.mail_date || "")}</td>`;
+      html += `<td>${escapeHtml(r.reason || "")}</td>`;
+      html += `<td><button type="button" class="btn btn-nav btn-ws3-off-date-del" data-date="${escapeHtml(
+        r.mail_date || ""
+      )}">Remove</button></td>`;
+      html += "</tr>";
+    }
+    html += "</tbody></table>";
+    container.innerHTML = html;
+    container.querySelectorAll(".btn-ws3-off-date-del").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const d = btn.getAttribute("data-date");
+        if (!d) return;
+        showError("");
+        try {
+          const r = await fetch(
+            `/api/system/ws3-off-dates?date=${encodeURIComponent(d)}`,
+            { method: "DELETE" }
+          );
+          const j = await r.json();
+          if (!r.ok) throw new Error(j.error || "Remove failed");
+          renderWs3OffDates(j.ws3_off_dates || []);
+          showBanner(`Removed WS3-off date ${d}.`);
+        } catch (e) {
+          showError(String(e.message || e));
+        }
+      });
+    });
+  }
+
+  async function loadWs3OffDates() {
+    const container = $("ws3OffDatesTable");
+    if (!container) return;
+    try {
+      const r = await fetch("/api/system/ws3-off-dates");
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "Failed to load WS3-off dates");
+      renderWs3OffDates(j.ws3_off_dates || []);
+    } catch (e) {
+      showError(String(e.message || e));
+    }
+  }
+
+  const btnAddWs3OffDate = $("btnAddWs3OffDate");
+  if (btnAddWs3OffDate) {
+    btnAddWs3OffDate.addEventListener("click", async () => {
+      showError("");
+      showBanner("");
+      const d = ($("ws3OffDateInput") && $("ws3OffDateInput").value) || "";
+      const reason = ($("ws3OffDateReason") && $("ws3OffDateReason").value) || "";
+      if (!d) {
+        showError("Choose a WS3-off date.");
+        return;
+      }
+      try {
+        const r = await fetch("/api/system/ws3-off-dates", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mail_date: d, reason }),
+        });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || "Add failed");
+        renderWs3OffDates(j.ws3_off_dates || []);
+        showBanner(`WS3-off date ${d} saved.`);
+        if ($("ws3OffDateReason")) $("ws3OffDateReason").value = "";
+      } catch (e) {
+        showError(String(e.message || e));
+      }
+    });
+    loadWs3OffDates();
+  }
+
   // --- Backup & Restore ------------------------------------------------------
   const btnDownloadBackup = $("btnDownloadBackup");
   const btnDownloadBackupLabel = btnDownloadBackup ? btnDownloadBackup.textContent : "Download backup";

@@ -2602,6 +2602,177 @@ def fill_parcel_report_worksheet(
     ws.freeze_panes = "A2"
 
 
+# Public USPS tracking lookup. The label is the IMpb tracking number (IMPB after <FNC1>).
+USPS_TRACKING_URL = "https://tools.usps.com/go/TrackConfirmAction?tLabels={tracking}"
+_TRACKING_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+
+def usps_tracking_url(tracking: str) -> str | None:
+    """USPS Track & Confirm URL for one parcel tracking number."""
+    token = str(tracking or "").strip()
+    if not token or _TRACKING_TOKEN_RE.fullmatch(token) is None:
+        return None
+    return USPS_TRACKING_URL.format(tracking=token)
+
+
+def parcel_tracking_download_name(
+    start_date: str,
+    end_date: str,
+    parent_number: int | None,
+    customer_number: int | None,
+) -> str:
+    scope = parcel_report_scope_label(parent_number, customer_number)
+    return f"Parcel_Tracking_{scope}_{start_date}_{end_date}.xlsx"
+
+
+def parcel_tracking_friendly_download_name(
+    *,
+    title_name: str | None,
+    parent_number: int,
+    end_date: str,
+) -> str:
+    """Example: "Blue Cross Blue Shield (3901) Parcel Tracking 6-12-2026.xlsx"."""
+    cust_name = _safe_filename_piece((title_name or f"Account {parent_number}").strip())
+    try:
+        dt = datetime.strptime(end_date, "%Y-%m-%d")
+        end_label = _safe_filename_piece(f"{dt.month}-{dt.day}-{dt.year}")
+    except ValueError:
+        end_label = _safe_filename_piece(_short_mdy(end_date))
+    return f"{cust_name} ({int(parent_number)}) Parcel Tracking {end_label}.xlsx"
+
+
+def fill_parcel_tracking_worksheet(
+    ws,
+    start_date: str,
+    end_date: str,
+    parent_number: int | None,
+    customer_number: int | None = None,
+    show_parents: bool = True,
+    show_main: bool = True,
+) -> None:
+    """Parcel-report pieces with a clickable USPS tracking number in the last column."""
+    conn = db.get_connection()
+    try:
+        rows = db.query_parcel_tracking_rows(
+            conn,
+            start_date,
+            end_date,
+            parent_number,
+            customer_number,
+            show_parents,
+            show_main,
+        )
+    finally:
+        conn.close()
+
+    headers = [
+        "Customer #",
+        "Customer Name",
+        "Parent Name",
+        "Piece ID",
+        "Time Stamp",
+        "Mail Class",
+        "Zone",
+        "Weight (oz)",
+        "Address",
+        "City",
+        "State",
+        "ZIP",
+        "Tracking Number",
+    ]
+    tracking_col = len(headers)
+    header_fill = PatternFill("solid", start_color="BDD7EE")
+    header_font = Font(name="Arial", bold=True, size=11)
+    data_font = Font(name="Arial", size=10)
+    link_font = Font(name="Arial", size=10, color="0563C1", underline="single")
+
+    for col, header in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center")
+
+    for i, row in enumerate(rows, 2):
+        values = [
+            row["custom_account_code"],
+            row["account_name"],
+            row["parent_name"],
+            row["piece_id"],
+            row["time_stamp"],
+            row["usps_mail_class"],
+            row["zone"],
+            row["weight_oz"],
+            row["address"],
+            row["city"],
+            row["state"],
+            row["zip"],
+        ]
+        for col, value in enumerate(values, 1):
+            cell = ws.cell(i, col, value if value is not None else "")
+            cell.font = data_font
+        tracking = str(row["tracking_number"])
+        link = ws.cell(i, tracking_col, tracking)
+        link.number_format = "@"
+        link.font = link_font
+        url = usps_tracking_url(tracking)
+        if url:
+            link.hyperlink = url
+
+    n = max(len(rows) + 1, 1)
+    tot = n + 1
+    bold = Font(name="Arial", bold=True, size=11)
+    top_border = Border(top=Side(style="thin"))
+    label = ws.cell(tot, 1, "TOTALS")
+    label.font = bold
+    label.border = top_border
+    track_letter = get_column_letter(tracking_col)
+    if len(rows) == 0:
+        count_cell = ws.cell(tot, tracking_col, 0)
+    else:
+        count_cell = ws.cell(tot, tracking_col, f"=COUNTA({track_letter}2:{track_letter}{n})")
+    count_cell.font = bold
+    count_cell.border = top_border
+    count_cell.alignment = Alignment(horizontal="right")
+
+    widths = [12, 30, 30, 28, 18, 25, 8, 12, 32, 18, 8, 12, 28]
+    for idx, width in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(tracking_col)}{max(n, 1)}"
+
+
+def export_parcel_tracking_report(
+    start_date: str,
+    end_date: str,
+    parent_number: int | None,
+    customer_number: int | None = None,
+    show_parents: bool = True,
+    show_main: bool = True,
+) -> Path:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Parcel Tracking"
+    fill_parcel_tracking_worksheet(
+        ws,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+    )
+    scope = parcel_report_scope_label(parent_number, customer_number)
+    out = Path(
+        tempfile.mkstemp(
+            suffix=f"_Parcel_Tracking_{scope}_{start_date}_{end_date}.xlsx",
+            prefix="parcel_tracking_",
+        )[1]
+    )
+    wb.save(out)
+    return out
+
+
 def export_parcel_report(
     start_date: str,
     end_date: str,

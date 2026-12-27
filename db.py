@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 import re
 import sqlite3
@@ -235,6 +236,49 @@ CREATE INDEX IF NOT EXISTS idx_parcel_costs_lookup
 CREATE TABLE IF NOT EXISTS app_settings (
     key         TEXT PRIMARY KEY NOT NULL,
     value_real  REAL
+);
+
+CREATE TABLE IF NOT EXISTS closed_dates (
+    closed_date TEXT PRIMARY KEY NOT NULL,
+    reason      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ws3_off_dates (
+    mail_date TEXT PRIMARY KEY NOT NULL,
+    reason    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS account_txn_imports (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_name   TEXT    NOT NULL UNIQUE,
+    mail_date   TEXT    NOT NULL,
+    imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    row_count   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS account_txn_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id     INTEGER NOT NULL REFERENCES account_txn_imports(id) ON DELETE CASCADE,
+    mail_date     TEXT    NOT NULL,
+    account_code  INTEGER,
+    workstation   TEXT,
+    operator      TEXT,
+    mail_class    TEXT,
+    time_start    TEXT,
+    time_end      TEXT,
+    pieces        INTEGER NOT NULL,
+    total_cost    REAL,
+    source_row    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_account_txn_events_date ON account_txn_events(mail_date);
+CREATE INDEX IF NOT EXISTS idx_account_txn_events_account ON account_txn_events(account_code);
+
+CREATE TABLE IF NOT EXISTS daily_review (
+    mail_date  TEXT PRIMARY KEY NOT NULL,
+    status     TEXT NOT NULL,
+    issues_json TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    note       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS billing_imports (
@@ -660,6 +704,9 @@ def get_connection() -> sqlite3.Connection:
     _migrate_pitney_transactions_dedup_key(conn)
     _ensure_app_settings(conn)
     _ensure_pricing_terms(conn)
+    _ensure_closed_dates(conn)
+    _ensure_ws3_off_dates(conn)
+    _ensure_account_txn_tables(conn)
     return conn
 
 
@@ -970,6 +1017,448 @@ def _ensure_app_settings(conn: sqlite3.Connection) -> None:
     _seed_scheduler_settings(conn)
 
 
+_SEEDED_CLOSED_DATES: tuple[tuple[str, str], ...] = (
+    ("2026-11-26", "Thanksgiving"),
+)
+
+
+def _ensure_closed_dates(conn: sqlite3.Connection) -> None:
+    """Plant-closed dates are skipped by report readiness (not treated as missing files)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS closed_dates (
+            closed_date TEXT PRIMARY KEY NOT NULL,
+            reason      TEXT
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO closed_dates (closed_date, reason) VALUES (?, ?)",
+        _SEEDED_CLOSED_DATES,
+    )
+
+
+def closed_date_set(conn: sqlite3.Connection) -> set[str]:
+    try:
+        rows = conn.execute("SELECT closed_date FROM closed_dates").fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    return {str(r[0]) for r in rows if r[0]}
+
+
+def list_closed_dates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT closed_date, reason FROM closed_dates ORDER BY closed_date"
+    ).fetchall()
+    return [
+        {"closed_date": str(r["closed_date"]), "reason": r["reason"] or ""}
+        for r in rows
+    ]
+
+
+def add_closed_date(conn: sqlite3.Connection, closed_date: str, reason: str | None = None) -> None:
+    try:
+        date.fromisoformat(closed_date)
+    except ValueError as e:
+        raise ValueError("closed_date must be YYYY-MM-DD") from e
+    conn.execute(
+        """
+        INSERT INTO closed_dates (closed_date, reason) VALUES (?, ?)
+        ON CONFLICT(closed_date) DO UPDATE SET reason = excluded.reason
+        """,
+        (closed_date, (reason or "").strip() or None),
+    )
+
+
+def delete_closed_date(conn: sqlite3.Connection, closed_date: str) -> bool:
+    cur = conn.execute("DELETE FROM closed_dates WHERE closed_date = ?", (closed_date,))
+    return cur.rowcount > 0
+
+
+_SEEDED_WS3_OFF_DATES: tuple[tuple[str, str], ...] = (
+    ("2026-11-27", "Flats not processed"),
+)
+
+
+def _ensure_ws3_off_dates(conn: sqlite3.Connection) -> None:
+    """Days the flats sorter did not run. WS3 is not required for readiness."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ws3_off_dates (
+            mail_date TEXT PRIMARY KEY NOT NULL,
+            reason    TEXT
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO ws3_off_dates (mail_date, reason) VALUES (?, ?)",
+        _SEEDED_WS3_OFF_DATES,
+    )
+
+
+def ws3_off_date_set(conn: sqlite3.Connection) -> set[str]:
+    try:
+        rows = conn.execute("SELECT mail_date FROM ws3_off_dates").fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    return {str(r[0]) for r in rows if r[0]}
+
+
+def list_ws3_off_dates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT mail_date, reason FROM ws3_off_dates ORDER BY mail_date"
+    ).fetchall()
+    return [
+        {"mail_date": str(r["mail_date"]), "reason": r["reason"] or ""}
+        for r in rows
+    ]
+
+
+def add_ws3_off_date(conn: sqlite3.Connection, mail_date: str, reason: str | None = None) -> None:
+    try:
+        date.fromisoformat(mail_date)
+    except ValueError as e:
+        raise ValueError("mail_date must be YYYY-MM-DD") from e
+    conn.execute(
+        """
+        INSERT INTO ws3_off_dates (mail_date, reason) VALUES (?, ?)
+        ON CONFLICT(mail_date) DO UPDATE SET reason = excluded.reason
+        """,
+        (mail_date, (reason or "").strip() or None),
+    )
+
+
+def delete_ws3_off_date(conn: sqlite3.Connection, mail_date: str) -> bool:
+    cur = conn.execute("DELETE FROM ws3_off_dates WHERE mail_date = ?", (mail_date,))
+    return cur.rowcount > 0
+
+
+def _ensure_account_txn_tables(conn: sqlite3.Connection) -> None:
+    """Meter Transactions-by-Account imports, events, and daily-review decisions."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS account_txn_imports (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_name   TEXT    NOT NULL UNIQUE,
+            mail_date   TEXT    NOT NULL,
+            imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            row_count   INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS account_txn_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            import_id     INTEGER NOT NULL REFERENCES account_txn_imports(id) ON DELETE CASCADE,
+            mail_date     TEXT    NOT NULL,
+            account_code  INTEGER,
+            workstation   TEXT,
+            operator      TEXT,
+            mail_class    TEXT,
+            time_start    TEXT,
+            time_end      TEXT,
+            pieces        INTEGER NOT NULL,
+            total_cost    REAL,
+            source_row    INTEGER
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_account_txn_events_date ON account_txn_events(mail_date)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_account_txn_events_account ON account_txn_events(account_code)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_review (
+            mail_date   TEXT PRIMARY KEY NOT NULL,
+            status      TEXT NOT NULL,
+            issues_json TEXT,
+            updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            note        TEXT
+        )
+        """
+    )
+
+
+# Transactions-by-Account is required for auto daily files on/after this date.
+TRANSACTIONS_REQUIRED_FROM = "2026-12-02"
+
+EFD_DAILY_CHECK_PARENTS: tuple[int, ...] = (3901, 3900, 3899)
+FLOOR_JOB_LABELS: dict[int, str] = {
+    2171: "2280",
+    2179: "2580",
+    2176: "2500",
+}
+EFD_LEFTOVER_POSTAGE_CLASSES: frozenset[str] = frozenset(
+    {
+        "NOCLASS",
+        "OtherCls",
+        "OTHERCLS",
+        "PkgSRetG",
+        "Priority",
+        "1CNAPres",
+        "1CSPiece",
+        "LIBRARY MAIL",
+        "LIBRARYMAIL",
+    }
+)
+
+
+def get_daily_review(conn: sqlite3.Connection, mail_date: str) -> dict[str, Any] | None:
+    try:
+        row = conn.execute(
+            "SELECT mail_date, status, issues_json, updated_at, note FROM daily_review WHERE mail_date = ?",
+            (mail_date,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    issues: list[Any] = []
+    raw = row["issues_json"]
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                issues = parsed
+        except ValueError:
+            issues = []
+    return {
+        "mail_date": str(row["mail_date"]),
+        "status": str(row["status"]),
+        "issues": issues,
+        "updated_at": row["updated_at"],
+        "note": row["note"] or "",
+    }
+
+
+def set_daily_review(
+    conn: sqlite3.Connection,
+    mail_date: str,
+    status: str,
+    issues: list[dict[str, Any]] | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    allowed = {"pending", "acknowledged", "cancelled"}
+    if status not in allowed:
+        raise ValueError(f"status must be one of {sorted(allowed)}")
+    date.fromisoformat(mail_date)
+    conn.execute(
+        """
+        INSERT INTO daily_review (mail_date, status, issues_json, note, updated_at)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(mail_date) DO UPDATE SET
+            status = excluded.status,
+            issues_json = excluded.issues_json,
+            note = excluded.note,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            mail_date,
+            status,
+            json.dumps(issues or []),
+            (note or "").strip() or None,
+        ),
+    )
+    out = get_daily_review(conn, mail_date)
+    assert out is not None
+    return out
+
+
+def _account_label(conn: sqlite3.Connection, account_code: int | None) -> str:
+    if account_code is None:
+        return "unknown account"
+    row = conn.execute(
+        "SELECT customer_name FROM customers WHERE customer_number = ?",
+        (int(account_code),),
+    ).fetchone()
+    name = str(row["customer_name"]).strip() if row and row["customer_name"] else ""
+    floor = FLOOR_JOB_LABELS.get(int(account_code))
+    if floor and name:
+        return f"{account_code} {name} (floor job {floor})"
+    if floor:
+        return f"{account_code} floor job {floor}"
+    if name:
+        return f"{account_code} {name}"
+    return str(account_code)
+
+
+def detect_daily_processing_issues(
+    conn: sqlite3.Connection,
+    mail_date: str,
+) -> list[dict[str, Any]]:
+    """Explicit leftover / mix-up issues for one mail date.
+
+    Flags leftover non-5-digit classes on EFD accounts, Library Mail parcels on
+    EFD, and destination-state parcel mix-ups. Small five-digit jobs on 2280 /
+    2580 / 2500 are valid BCBS volume. Same-job ``1ClFlat`` on an EFD account
+    that also ran 5-digit that day is not flagged.
+    """
+    issues: list[dict[str, Any]] = []
+    placeholders = ",".join("?" * len(EFD_DAILY_CHECK_PARENTS))
+
+    leftover_ph = ",".join("?" * len(EFD_LEFTOVER_POSTAGE_CLASSES))
+    for r in conn.execute(
+        f"""
+        SELECT p.account_code, c.customer_name, c.parent_number, p.mail_class,
+               SUM(p.pieces) AS pieces, ROUND(SUM(p.total_cost), 2) AS cost
+        FROM postage_data p
+        JOIN customers c ON c.customer_number = p.account_code
+        WHERE p.file_date = ?
+          AND c.parent_number IN ({placeholders})
+          AND p.mail_class IN ({leftover_ph})
+          AND p.pieces > 0
+        GROUP BY p.account_code, c.customer_name, c.parent_number, p.mail_class
+        """,
+        (
+            mail_date,
+            *EFD_DAILY_CHECK_PARENTS,
+            *EFD_LEFTOVER_POSTAGE_CLASSES,
+        ),
+    ):
+        acct = int(r["account_code"])
+        cls = str(r["mail_class"] or "")
+        pcs = int(r["pieces"] or 0)
+        cost = r["cost"]
+        issues.append(
+            {
+                "code": "efd_leftover_class",
+                "mail_date": mail_date,
+                "account_code": acct,
+                "mail_class": cls,
+                "pieces": pcs,
+                "cost": cost,
+                "message": (
+                    f"{pcs} {cls} piece(s) on {_account_label(conn, acct)}"
+                    f"{f' (${cost:.2f})' if cost is not None else ''}. "
+                    "This class is not EFD 5-digit flats — leftover from another "
+                    "job or a meter class left keyed after the run."
+                ),
+            }
+        )
+
+    for r in conn.execute(
+        f"""
+        SELECT p.account_code, c.customer_name, SUM(p.pieces) AS pieces,
+               ROUND(SUM(p.total_cost), 2) AS cost
+        FROM postage_data p
+        JOIN customers c ON c.customer_number = p.account_code
+        WHERE p.file_date = ?
+          AND c.parent_number IN ({placeholders})
+          AND p.mail_class = '1ClFlat'
+          AND p.pieces > 0
+        GROUP BY p.account_code, c.customer_name
+        """,
+        (mail_date, *EFD_DAILY_CHECK_PARENTS),
+    ):
+        acct = int(r["account_code"])
+        five = conn.execute(
+            """
+            SELECT COALESCE(SUM(pieces), 0) FROM postage_data
+            WHERE file_date = ? AND account_code = ? AND mail_class = '1CA5DFlt'
+            """,
+            (mail_date, acct),
+        ).fetchone()
+        if int(five[0] or 0) > 0:
+            continue
+        pcs = int(r["pieces"] or 0)
+        cost = r["cost"]
+        issues.append(
+            {
+                "code": "efd_orphan_1clflat",
+                "mail_date": mail_date,
+                "account_code": acct,
+                "mail_class": "1ClFlat",
+                "pieces": pcs,
+                "cost": cost,
+                "message": (
+                    f"{pcs} 1ClFlat piece(s) on {_account_label(conn, acct)}"
+                    f"{f' (${cost:.2f})' if cost is not None else ''} with no "
+                    "5-digit flats on that account the same day. This is usually "
+                    "leftover from another customer."
+                ),
+            }
+        )
+
+    ts_date = _billing_ts_date_sql("br.time_stamp")
+    for r in conn.execute(
+        f"""
+        SELECT br.custom_account_code, c.customer_name, br.usps_mail_class,
+               COUNT(*) AS n, ROUND(SUM(br.billing_amount), 2) AS cost
+        FROM billing_records br
+        JOIN customers c ON c.customer_number = br.custom_account_code
+        WHERE {ts_date} = ?
+          AND c.parent_number IN ({placeholders})
+          AND UPPER(COALESCE(br.usps_mail_class, '')) LIKE '%LIBRARY%'
+        GROUP BY br.custom_account_code, c.customer_name, br.usps_mail_class
+        """,
+        (mail_date, *EFD_DAILY_CHECK_PARENTS),
+    ):
+        acct = int(r["custom_account_code"])
+        n = int(r["n"] or 0)
+        cost = r["cost"]
+        issues.append(
+            {
+                "code": "efd_library_mail",
+                "mail_date": mail_date,
+                "account_code": acct,
+                "mail_class": str(r["usps_mail_class"] or "LIBRARY MAIL"),
+                "pieces": n,
+                "cost": cost,
+                "message": (
+                    f"{n} Library Mail parcel(s) on {_account_label(conn, acct)}"
+                    f"{f' (${cost:.2f})' if cost is not None else ''}. "
+                    "Library Mail is not an EFD product — leftover from another job."
+                ),
+            }
+        )
+
+    for anom in detect_parcel_account_anomalies(conn, mail_date, mail_date):
+        msg = str(anom.get("message") or "").strip()
+        if not msg:
+            continue
+        issues.append(
+            {
+                "code": "parcel_account_anomaly",
+                "mail_date": mail_date,
+                "account_code": anom.get("from_account"),
+                "mail_class": "parcel",
+                "pieces": anom.get("piece_count"),
+                "cost": None,
+                "message": msg,
+            }
+        )
+
+    issues.sort(
+        key=lambda i: (
+            str(i.get("code") or ""),
+            int(i.get("account_code") or 0),
+            str(i.get("mail_class") or ""),
+        )
+    )
+    return issues
+
+
+def daily_generation_blocked(
+    conn: sqlite3.Connection, mail_date: str
+) -> tuple[bool, list[dict[str, Any]], dict[str, Any] | None]:
+    """True when issues exist and the user has not acknowledged them.
+
+    Cancelled days stay blocked while issues remain. Empty issues never block.
+    """
+    issues = detect_daily_processing_issues(conn, mail_date)
+    review = get_daily_review(conn, mail_date)
+    if not issues:
+        return False, [], review
+    status = (review or {}).get("status")
+    if status == "acknowledged":
+        return False, issues, review
+    return True, issues, review
+
+
 def _ensure_pricing_terms(conn: sqlite3.Connection) -> None:
     """Create `pricing_terms` and seed the baseline revision when empty."""
     conn.execute(
@@ -1132,6 +1621,9 @@ def init_db() -> None:
     _migrate_pitney_transactions_dedup_key(conn)
     _ensure_app_settings(conn)
     _ensure_pricing_terms(conn)
+    _ensure_closed_dates(conn)
+    _ensure_ws3_off_dates(conn)
+    _ensure_account_txn_tables(conn)
     clamp_negative_ws3_reject_counts(conn)
     conn.commit()
     conn.close()
@@ -5214,6 +5706,92 @@ def query_parcel_report_rows(
     return out
 
 
+def _first_nonblank(*values: Any) -> str:
+    for value in values:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def query_parcel_tracking_rows(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    parent_number: int | None,
+    customer_number: int | None,
+    show_parents: bool,
+    show_main: bool,
+) -> list[dict[str, Any]]:
+    """Parcel-report pieces that have a USPS tracking number, one row per piece.
+
+    Uses the same billing scope as the parcel report. Postage pieces over 13 oz
+    are omitted because they have no IMPB. Tracking is the IMPB barcode with the
+    routing-zip prefix removed.
+    """
+    where_sql, params = _parcel_billing_filters(
+        conn,
+        start_date,
+        end_date,
+        parent_number,
+        customer_number,
+        show_parents,
+        show_main,
+        None,
+    )
+    cur = conn.execute(
+        f"""
+        SELECT br.custom_account_code,
+               COALESCE(NULLIF(TRIM(c.customer_name), ''), '(no name)') AS account_name,
+               CASE WHEN c.customer_number IS NULL THEN NULL
+                    ELSE COALESCE(c.parent_name, c.customer_name) END AS parent_name,
+               br.piece_id, br.time_stamp, br.usps_mail_class, br.zone,
+               br.weight_oz, br.department_name,
+               br.ezconfirm_name, br.ezconfirm_company, br.ezconfirm_address1,
+               br.ezconfirm_city, br.ezconfirm_state, br.ezconfirm_zip, br.ezconfirm_zip4,
+               br.hr_address, br.hr_city, br.hr_state, br.hr_zip,
+               br.impb, br.impb_normalized
+        FROM billing_records br
+        LEFT JOIN customers c ON br.custom_account_code = c.customer_number
+        WHERE {where_sql}
+        ORDER BY br.time_stamp, br.custom_account_code, br.usps_mail_class, br.piece_id
+        """,
+        params,
+    )
+    out: list[dict[str, Any]] = []
+    for row in cur.fetchall():
+        tracking = _first_nonblank(row["impb_normalized"]) or normalize_billing_impb(row["impb"])
+        if not tracking:
+            continue
+        zip_code = _first_nonblank(row["ezconfirm_zip"], row["hr_zip"])
+        zip4 = _first_nonblank(row["ezconfirm_zip4"])
+        if zip_code and zip4 and "-" not in zip_code:
+            zip_code = f"{zip_code}-{zip4}"
+        out.append(
+            {
+                "custom_account_code": row["custom_account_code"],
+                "account_name": row["account_name"],
+                "parent_name": row["parent_name"],
+                "piece_id": row["piece_id"],
+                "time_stamp": row["time_stamp"],
+                "usps_mail_class": row["usps_mail_class"],
+                "zone": row["zone"],
+                "weight_oz": row["weight_oz"],
+                "department_name": row["department_name"],
+                "recipient": _first_nonblank(row["ezconfirm_name"]),
+                "company": _first_nonblank(row["ezconfirm_company"]),
+                "address": _first_nonblank(row["ezconfirm_address1"], row["hr_address"]),
+                "city": _first_nonblank(row["ezconfirm_city"], row["hr_city"]),
+                "state": _first_nonblank(row["ezconfirm_state"], row["hr_state"]),
+                "zip": zip_code,
+                "tracking_number": tracking,
+            }
+        )
+    return out
+
+
 def query_parcel_billing_rows_full(
     conn: sqlite3.Connection,
     start_date: str,
@@ -6614,15 +7192,24 @@ def query_parcels(
     return out
 
 
-def _business_days_in_range(start_date: str, end_date: str) -> list[str]:
-    """ISO dates (YYYY-MM-DD) for Mon–Fri inclusive between start and end."""
+def _business_days_in_range(
+    start_date: str,
+    end_date: str,
+    closed_dates: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """ISO dates (YYYY-MM-DD) for Mon–Fri inclusive between start and end.
+
+    ``closed_dates`` are plant holidays and are omitted (same as weekends).
+    """
+    skip = closed_dates or set()
     start = date.fromisoformat(start_date)
     end = date.fromisoformat(end_date)
     days: list[str] = []
     d = start
     while d <= end:
-        if d.weekday() < 5:
-            days.append(d.isoformat())
+        iso = d.isoformat()
+        if d.weekday() < 5 and iso not in skip:
+            days.append(iso)
         d += timedelta(days=1)
     return days
 
@@ -6905,10 +7492,20 @@ def query_report_readiness(
     For each business day in [start_date, end_date], check postage (BM import),
     parcel billing (mailing date on billing_records), and WS3 presort (mail_date).
 
+    Dates in ``ws3_off_dates`` skip the WS3 requirement (sorter down / flats
+    not processed) but still need postage and parcels.
+
+    Dates on/after ``TRANSACTIONS_REQUIRED_FROM`` also require a
+    Transactions-by-Account import.
+
     ``parcel_anomalies`` is a data-quality warning only: it does not flip
-    ``ready`` to false when source files are present.
+    ``ready`` to false when source files are present. Processing leftover
+    issues also leave ``ready`` true so the user can acknowledge and still
+    create daily files, or cancel.
     """
-    expected = _business_days_in_range(start_date, end_date)
+    expected = _business_days_in_range(
+        start_date, end_date, closed_date_set(conn)
+    )
     expected_set = set(expected)
 
     postage_days = {
@@ -6947,19 +7544,39 @@ def query_report_readiness(
         ).fetchall()
     }
 
+    txn_days = {
+        r[0]
+        for r in conn.execute(
+            """
+            SELECT DISTINCT mail_date FROM account_txn_imports
+            WHERE mail_date BETWEEN ? AND ?
+            """,
+            (start_date, end_date),
+        ).fetchall()
+        if r[0]
+    }
+    txn_required = {d for d in expected if d >= TRANSACTIONS_REQUIRED_FROM}
+
     missing_postage = sorted(expected_set - postage_days)
     missing_parcel = sorted(expected_set - parcel_days)
-    missing_ws3 = sorted(expected_set - ws3_days)
+    missing_ws3 = sorted(expected_set - ws3_days - ws3_off_date_set(conn))
+    missing_txn = sorted(txn_required - txn_days)
 
     ready = (
         len(expected) > 0
         and not missing_postage
         and not missing_parcel
         and not missing_ws3
+        and not missing_txn
     )
 
     day_ready = {
-        d: (d not in missing_postage and d not in missing_parcel and d not in missing_ws3)
+        d: (
+            d not in missing_postage
+            and d not in missing_parcel
+            and d not in missing_ws3
+            and d not in missing_txn
+        )
         for d in expected
     }
 
@@ -6970,6 +7587,12 @@ def query_report_readiness(
         status = exports.daily_report_set_status(d) or {}
         skipped = status.get("skipped") or []
         failed = status.get("failed") or []
+        blocked, issues, review = daily_generation_blocked(conn, d) if day_ready[d] else (
+            False,
+            [],
+            get_daily_review(conn, d),
+        )
+        review_status = (review or {}).get("status")
         if not day_ready[d]:
             daily_reports.append(
                 {
@@ -6978,6 +7601,9 @@ def query_report_readiness(
                     "folder_relative": None,
                     "skipped": skipped,
                     "failed": failed,
+                    "issues": issues,
+                    "review_status": review_status,
+                    "blocked": False,
                 }
             )
             continue
@@ -6993,11 +7619,19 @@ def query_report_readiness(
                 ),
                 "skipped": skipped,
                 "failed": failed,
+                "issues": issues,
+                "review_status": review_status,
+                "blocked": bool(blocked) and not complete,
             }
         )
 
     reports_created = ready and all(item["complete"] for item in daily_reports)
     parcel_anomalies = detect_parcel_account_anomalies(conn, start_date, end_date)
+    processing_issues = [
+        issue
+        for item in daily_reports
+        for issue in (item.get("issues") or [])
+    ]
 
     return {
         "ready": ready,
@@ -7008,10 +7642,12 @@ def query_report_readiness(
             "postage": missing_postage,
             "parcel": missing_parcel,
             "ws3_presort": missing_ws3,
+            "transactions": missing_txn,
         },
         "reports_created": reports_created,
         "daily_reports": daily_reports,
         "parcel_anomalies": parcel_anomalies,
+        "processing_issues": processing_issues,
     }
 
 

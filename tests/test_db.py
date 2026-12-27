@@ -454,6 +454,172 @@ def test_export_parcel_report_workbook(monkeypatch):
     )
 
 
+def test_export_parcel_tracking_report_links_impb(monkeypatch):
+    """Tracking export keeps parcel-report scope and links the IMPB tracking number."""
+    from openpyxl import load_workbook
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "parcel_tracking.db"
+        monkeypatch.setattr(dbmod, "DB_PATH", p)
+        dbmod.init_db()
+        conn = dbmod.get_connection()
+        try:
+            conn.executemany(
+                """
+                INSERT INTO customers (customer_number, customer_name, parent_number, parent_name)
+                VALUES (?, ?, ?, ?)
+                """,
+                [
+                    (100, "Parent Co", None, None),
+                    (101, "Child A", 100, "Parent Co"),
+                    (202, "Other", None, None),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO billing_imports (billing_id, file_name, row_count) VALUES ('b1', 'b.csv', 3)"
+            )
+            conn.executemany(
+                """
+                INSERT INTO billing_records (
+                    billing_import_id, custom_account_code, account_name, time_stamp,
+                    weight_oz, usps_mail_class, billing_amount, fully_paid_postage, piece_id,
+                    zone, department_name, impb, impb_normalized,
+                    ezconfirm_name, ezconfirm_city, ezconfirm_state, ezconfirm_zip, ezconfirm_zip4,
+                    hr_city, hr_state, hr_zip
+                ) VALUES (
+                    1, ?, 'Child', ?, 20.0, 'USPS GROUND ADVANTAGE', 4.0, 5.0, ?,
+                    '4', 'Claims', ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?
+                )
+                """,
+                [
+                    (
+                        101,
+                        "4/2/2026 11:00",
+                        "PX1",
+                        "42094538<FNC1>9434640109627018251640",
+                        "9434640109627018251640",
+                        "Ada Lovelace",
+                        "Kansas City",
+                        "MO",
+                        "64108",
+                        "1234",
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        101,
+                        "4/2/2026 15:00",
+                        "PX3",
+                        "9400140109627770712388",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "Olathe",
+                        "KS",
+                        "66061",
+                    ),
+                    (
+                        101,
+                        "4/3/2026 09:00",
+                        "PX2",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "Ignored",
+                        "KS",
+                        "66062",
+                    ),
+                    (
+                        202,
+                        "4/2/2026 12:00",
+                        "OTHER",
+                        "9400140109627770712388",
+                        "9400140109627770712388",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "Austin",
+                        "TX",
+                        "78701",
+                    ),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        out = exports_mod.export_parcel_tracking_report(
+            "2026-04-01", "2026-04-30", 100, None, True, True
+        )
+        try:
+            wb = load_workbook(out)
+            ws = wb.active
+            assert ws.title == "Parcel Tracking"
+            assert ws.cell(1, 1).value == "Customer #"
+            assert [ws.cell(1, c).value for c in range(1, 14)] == [
+                "Customer #",
+                "Customer Name",
+                "Parent Name",
+                "Piece ID",
+                "Time Stamp",
+                "Mail Class",
+                "Zone",
+                "Weight (oz)",
+                "Address",
+                "City",
+                "State",
+                "ZIP",
+                "Tracking Number",
+            ]
+            assert ws.max_row == 4
+            assert ws.cell(2, 1).value == 101
+            assert ws.cell(2, 3).value == "Parent Co"
+            assert ws.cell(2, 4).value == "PX1"
+            assert ws.cell(2, 10).value == "Kansas City"
+            assert ws.cell(2, 11).value == "MO"
+            assert ws.cell(2, 12).value == "64108-1234"
+            tracking = "9434640109627018251640"
+            assert ws.cell(2, 13).value == tracking
+            assert ws.cell(2, 13).hyperlink.target == (
+                "https://tools.usps.com/go/TrackConfirmAction?tLabels=" + tracking
+            )
+            assert ws.cell(3, 4).value == "PX3"
+            assert ws.cell(3, 10).value == "Olathe"
+            assert ws.cell(3, 11).value == "KS"
+            assert ws.cell(3, 12).value == "66061"
+            assert ws.cell(3, 13).value == "9400140109627770712388"
+            assert ws.cell(3, 13).hyperlink.target.endswith("9400140109627770712388")
+            assert ws.cell(4, 1).value == "TOTALS"
+            assert ws.cell(4, 13).value == "=COUNTA(M2:M3)"
+        finally:
+            out.unlink(missing_ok=True)
+
+    assert exports_mod.parcel_tracking_download_name("2026-04-01", "2026-04-02", None, None) == (
+        "Parcel_Tracking_ALL_2026-04-01_2026-04-02.xlsx"
+    )
+    assert exports_mod.parcel_tracking_friendly_download_name(
+        title_name="Parent Co",
+        parent_number=100,
+        end_date="2026-04-30",
+    ) == "Parent Co (100) Parcel Tracking 4-30-2026.xlsx"
+    assert exports_mod.usps_tracking_url("9434640109627018251640") == (
+        "https://tools.usps.com/go/TrackConfirmAction?tLabels=9434640109627018251640"
+    )
+    assert exports_mod.usps_tracking_url("42094538<FNC1>9434640109627018251640") is None
+
+
 def test_export_parcel_zone_summary_includes_af_hm_sections(monkeypatch, tmp_path):
     """Parcel Invoice workbook: over-10lb block, then per-customer invoice table below the zone grid."""
     from openpyxl import load_workbook

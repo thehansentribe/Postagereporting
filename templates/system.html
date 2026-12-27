@@ -91,6 +91,58 @@
     </section>
 
     <section class="panel">
+      <div class="system-actions">
+        <button type="button" class="btn btn-primary" id="btnAddClosedDate">Add closed date</button>
+      </div>
+      <h2 class="system-section-title">Plant closed dates</h2>
+      <p class="system-hint">
+        Holidays and other days the plant is closed. These weekdays are skipped by
+        daily-file readiness (no missing postage / parcels / WS3 warning).
+      </p>
+      <div class="system-actions system-inline-fields">
+        <label class="field">
+          <span class="field-label">Date</span>
+          <input type="date" id="closedDateInput" />
+        </label>
+        <label class="field grow">
+          <span class="field-label">Reason</span>
+          <input type="text" id="closedDateReason" placeholder="e.g. Thanksgiving" />
+        </label>
+      </div>
+      <div class="table-wrap">
+        <div class="table-scroll">
+          <div id="closedDatesTable"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="system-actions">
+        <button type="button" class="btn btn-primary" id="btnAddWs3OffDate">Add WS3-off date</button>
+      </div>
+      <h2 class="system-section-title">WS3 off dates</h2>
+      <p class="system-hint">
+        Days the flats sorter did not run. Postage and parcels are still required;
+        WS3 is not treated as missing, so daily reports can generate without it.
+      </p>
+      <div class="system-actions system-inline-fields">
+        <label class="field">
+          <span class="field-label">Date</span>
+          <input type="date" id="ws3OffDateInput" />
+        </label>
+        <label class="field grow">
+          <span class="field-label">Reason</span>
+          <input type="text" id="ws3OffDateReason" placeholder="e.g. Flats not processed" />
+        </label>
+      </div>
+      <div class="table-wrap">
+        <div class="table-scroll">
+          <div id="ws3OffDatesTable"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
       <h2 class="system-section-title">Notice 123 rate case</h2>
       <p class="system-hint">
         Upload a USPS Notice 123 price-change <code>.zip</code>. Files are extracted to

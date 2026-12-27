@@ -1402,6 +1402,11 @@
         body: JSON.stringify({ start_date: startDate, end_date: endDate }),
       });
       if (r.ok) {
+        const j = await r.json().catch(() => ({}));
+        if ((j.blocked || []).length) {
+          refreshReportReadiness();
+          return;
+        }
         _dailyReportsAttempted.add(key);
         refreshReportReadiness();
       }
@@ -1425,6 +1430,103 @@
     });
     const dateBit = dates.length ? ` on ${dates.join(", ")}` : "";
     return `${list.length} possible parcel account mix-ups${dateBit}`;
+  }
+
+  function collectProcessingIssues(j) {
+    const fromRoot = j.processing_issues || [];
+    if (fromRoot.length) return fromRoot;
+    const out = [];
+    (j.daily_reports || []).forEach((entry) => {
+      (entry.issues || []).forEach((issue) => out.push(issue));
+    });
+    return out;
+  }
+
+  function blockedDailyEntries(j) {
+    return (j.daily_reports || []).filter((entry) => entry && entry.blocked);
+  }
+
+  async function submitDailyReview(mailDate, action) {
+    const r = await fetch("/api/reports/daily-review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mail_date: mailDate, action }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Review failed");
+    return j;
+  }
+
+  function updateProcessingIssuesNotice(j) {
+    const el = $("processingIssuesNotice");
+    if (!el) return;
+    const issues = collectProcessingIssues(j);
+    const blocked = blockedDailyEntries(j);
+    if (!issues.length) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = "";
+    const heading = document.createElement("strong");
+    heading.textContent =
+      issues.length === 1
+        ? "Processing issue found:"
+        : `Processing issues found (${issues.length}):`;
+    el.appendChild(heading);
+    const ul = document.createElement("ul");
+    issues.forEach((issue) => {
+      const li = document.createElement("li");
+      const dateBit = issue.mail_date ? `${fmtDisplayDate(issue.mail_date)} — ` : "";
+      li.textContent = `${dateBit}${issue.message || "Unspecified issue"}`;
+      ul.appendChild(li);
+    });
+    el.appendChild(ul);
+
+    const actionable = blocked.filter((entry) => entry.review_status !== "cancelled");
+    if (actionable.length) {
+      const actions = document.createElement("div");
+      actions.className = "issue-actions";
+      actionable.forEach((entry) => {
+        const dateLabel = fmtDisplayDate(entry.date);
+        const createBtn = document.createElement("button");
+        createBtn.type = "button";
+        createBtn.className = "btn btn-primary";
+        createBtn.textContent = `Create daily files for ${dateLabel} anyway`;
+        createBtn.addEventListener("click", async () => {
+          createBtn.disabled = true;
+          try {
+            await submitDailyReview(entry.date, "acknowledge");
+            refreshReportReadiness();
+          } catch (e) {
+            createBtn.disabled = false;
+            alert(String(e.message || e));
+          }
+        });
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-nav";
+        cancelBtn.textContent = `Don't create daily files for ${dateLabel}`;
+        cancelBtn.addEventListener("click", async () => {
+          cancelBtn.disabled = true;
+          try {
+            await submitDailyReview(entry.date, "cancel");
+            refreshReportReadiness();
+          } catch (e) {
+            cancelBtn.disabled = false;
+            alert(String(e.message || e));
+          }
+        });
+        actions.appendChild(createBtn);
+        actions.appendChild(cancelBtn);
+      });
+      el.appendChild(actions);
+    } else if (blocked.some((entry) => entry.review_status === "cancelled")) {
+      const p = document.createElement("p");
+      p.textContent = "Daily file creation was cancelled for this day until the issues are fixed or you choose to create anyway.";
+      el.appendChild(p);
+    }
+    el.classList.remove("hidden");
   }
 
   function updateParcelAnomalyNotice(anomalies) {
@@ -1461,7 +1563,14 @@
     const count = j.business_day_count || 0;
     const entry = (j.daily_reports || [])[0];
     const anomalies = j.parcel_anomalies || [];
+    const issues = collectProcessingIssues(j);
     if (count !== 1 || !entry) {
+      el.classList.add("hidden");
+      el.classList.remove("generated", "pending", "alert");
+      el.textContent = "";
+      return;
+    }
+    if (entry.blocked || (issues.length && !entry.complete)) {
       el.classList.add("hidden");
       el.classList.remove("generated", "pending", "alert");
       el.textContent = "";
@@ -1505,9 +1614,12 @@
 
       const count = j.business_day_count || 0;
       const anomalies = j.parcel_anomalies || [];
-      const hasAnomaly = anomalies.length > 0;
+      const issues = collectProcessingIssues(j);
+      const blocked = blockedDailyEntries(j);
+      const hasAnomaly = anomalies.length > 0 || issues.length > 0;
       updateDailyReportsNotice(j);
-      updateParcelAnomalyNotice(anomalies);
+      updateProcessingIssuesNotice(j);
+      updateParcelAnomalyNotice(issues.length ? [] : anomalies);
       if (bar) bar.classList.toggle("alert", hasAnomaly);
       dot.classList.toggle("alert", hasAnomaly);
       if (count === 0) {
@@ -1520,7 +1632,13 @@
 
       if (j.ready) {
         const rangeLabel = formatReadinessRangeLabel(j.start_date, j.end_date, count);
-        if (hasAnomaly) {
+        if (issues.length || blocked.length) {
+          dot.classList.remove("ready");
+          const n = issues.length;
+          label.textContent = j.reports_created
+            ? `Reports created, but ${n} processing issue(s) (${rangeLabel})`
+            : `${n} processing issue(s) — create daily files or cancel (${rangeLabel})`;
+        } else if (hasAnomaly) {
           dot.classList.remove("ready");
           label.textContent = j.reports_created
             ? `Reports created, but parcel data looks off (${rangeLabel})`
@@ -1533,7 +1651,7 @@
             label.textContent = `All reports ready (${rangeLabel})`;
           }
         }
-        if (!j.reports_created) {
+        if (!j.reports_created && !blocked.length && !issues.length) {
           autoCreateDailyReports(j.start_date, j.end_date);
         }
         return;
@@ -1550,6 +1668,9 @@
       }
       if ((missing.ws3_presort || []).length) {
         parts.push(`WS3 presort (${formatMissingDates(missing.ws3_presort)})`);
+      }
+      if ((missing.transactions || []).length) {
+        parts.push(`Transactions (${formatMissingDates(missing.transactions)})`);
       }
       const missingText = parts.length
         ? `Missing: ${parts.join("; ")}`
@@ -1568,6 +1689,7 @@
         notice.textContent = "";
       }
       updateParcelAnomalyNotice([]);
+      updateProcessingIssuesNotice({ processing_issues: [], daily_reports: [] });
     }
   }
 
@@ -2891,6 +3013,69 @@
     }
   });
 
+  function dailyReportsRecreateMessage(dates) {
+    const labels = (dates || []).map(fmtDisplayDate).filter(Boolean);
+    if (labels.length === 1) {
+      return `Daily reports for ${labels[0]} were already created. Create a new report to replace them?`;
+    }
+    return `Daily reports were already created for ${labels.join(", ")}. Create new reports to replace them?`;
+  }
+
+  function confirmRecreateDailyReports(dates) {
+    const overlay = $("dailyReportsRecreateOverlay");
+    const message = $("dailyReportsRecreateMessage");
+    const confirmBtn = $("btnConfirmDailyReportsRecreate");
+    const cancelBtn = $("btnCancelDailyReportsRecreate");
+    const closeBtn = $("btnCloseDailyReportsRecreate");
+    if (!overlay || !message || !confirmBtn || !cancelBtn) {
+      return Promise.resolve(
+        window.confirm(dailyReportsRecreateMessage(dates))
+      );
+    }
+    message.textContent = dailyReportsRecreateMessage(dates);
+    overlay.classList.remove("hidden");
+    overlay.setAttribute("aria-hidden", "false");
+    confirmBtn.focus();
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        overlay.classList.add("hidden");
+        overlay.setAttribute("aria-hidden", "true");
+        confirmBtn.removeEventListener("click", onConfirm);
+        cancelBtn.removeEventListener("click", onCancel);
+        closeBtn?.removeEventListener("click", onCancel);
+        overlay.removeEventListener("click", onOverlay);
+        document.removeEventListener("keydown", onKey);
+        resolve(ok);
+      };
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onOverlay = (ev) => {
+        if (ev.target === overlay) finish(false);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") finish(false);
+      };
+      confirmBtn.addEventListener("click", onConfirm);
+      cancelBtn.addEventListener("click", onCancel);
+      closeBtn?.addEventListener("click", onCancel);
+      overlay.addEventListener("click", onOverlay);
+      document.addEventListener("keydown", onKey);
+    });
+  }
+
+  async function alreadyCreatedDailyReportDates(start, end) {
+    const r = await fetch(
+      "/api/reports/readiness?" +
+        new URLSearchParams({ start_date: start, end_date: end }).toString()
+    );
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Could not check existing daily reports");
+    return (j.daily_reports || [])
+      .filter((entry) => entry && entry.complete)
+      .map((entry) => entry.date)
+      .filter(Boolean);
+  }
+
   $("btnExportEfdDailyReport").addEventListener("click", async () => {
     const btn = $("btnExportEfdDailyReport");
     setExportLoading(btn, true);
@@ -2901,16 +3086,26 @@
         alert("Choose a start and end date first.");
         return;
       }
+      const alreadyCreated = await alreadyCreatedDailyReportDates(start, end);
+      let force = false;
+      if (alreadyCreated.length) {
+        setExportLoading(btn, false);
+        const recreate = await confirmRecreateDailyReports(alreadyCreated);
+        if (!recreate) return;
+        force = true;
+        setExportLoading(btn, true);
+      }
       const r = await fetch("/api/export/daily-reports", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ start_date: start, end_date: end }),
+        body: JSON.stringify({ start_date: start, end_date: end, force }),
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "Daily report generation failed");
       const generated = j.generated || [];
       const skipped = j.skipped || [];
-      if (!generated.length && !skipped.length) {
+      const blocked = j.blocked || [];
+      if (!generated.length && !skipped.length && !blocked.length) {
         alert("No business days in the selected range.");
         return;
       }
@@ -2918,7 +3113,10 @@
       const withMissing = generated.filter((g) => (g.failed || []).length > 0);
       let msg = `Saved daily reports for ${generated.length} day(s).`;
       if (folders.length) msg += `\nFolder(s): ${folders.join(", ")}`;
-      if (skipped.length) msg += `\nSkipped (already complete): ${skipped.join(", ")}`;
+      if (skipped.length) msg += `\nSkipped: ${skipped.join(", ")}`;
+      if (blocked.length) {
+        msg += `\nWaiting on review: ${blocked.map((b) => b.date).join(", ")}`;
+      }
       if (withMissing.length) {
         msg += `\nMissing reports logged for: ${withMissing
           .map((g) => g.report_date)
@@ -2962,6 +3160,32 @@
       const blob = await r.blob();
       const name =
         filenameFromContentDisposition(r.headers.get("Content-Disposition") || "") || "parcel_report.xlsx";
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (e) {
+      alert(String(e.message || e));
+    } finally {
+      setExportLoading(btn, false);
+    }
+  });
+
+  $("btnExportParcelTracking").addEventListener("click", async () => {
+    const q = queryParams();
+    const btn = $("btnExportParcelTracking");
+    setExportLoading(btn, true);
+    try {
+      const r = await fetch("/api/export/parcel-tracking-report?" + q.toString());
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || "Export failed");
+      }
+      const blob = await r.blob();
+      const name =
+        filenameFromContentDisposition(r.headers.get("Content-Disposition") || "") ||
+        "parcel_tracking.xlsx";
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
       a.download = name;

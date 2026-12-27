@@ -475,6 +475,102 @@ def api_system_ws3_profiles_update():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/system/closed-dates")
+def api_system_closed_dates():
+    try:
+        conn = db.get_connection()
+        rows = db.list_closed_dates(conn)
+        conn.close()
+        return jsonify({"closed_dates": rows})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/system/closed-dates", methods=["POST"])
+def api_system_closed_dates_add():
+    payload = request.get_json(silent=True) or {}
+    closed_date = str(payload.get("closed_date") or payload.get("date") or "").strip()
+    reason = payload.get("reason")
+    try:
+        conn = db.get_connection()
+        with conn:
+            db.add_closed_date(conn, closed_date, None if reason is None else str(reason))
+        rows = db.list_closed_dates(conn)
+        conn.close()
+        return jsonify({"ok": True, "closed_dates": rows})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/system/closed-dates", methods=["DELETE"])
+def api_system_closed_dates_delete():
+    closed_date = (
+        (request.args.get("date") or request.args.get("closed_date") or "")
+        or str((request.get_json(silent=True) or {}).get("closed_date") or "")
+    ).strip()
+    if not closed_date:
+        return jsonify({"error": "date required"}), 400
+    try:
+        conn = db.get_connection()
+        with conn:
+            deleted = db.delete_closed_date(conn, closed_date)
+        rows = db.list_closed_dates(conn)
+        conn.close()
+        return jsonify({"ok": True, "deleted": deleted, "closed_dates": rows})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/system/ws3-off-dates")
+def api_system_ws3_off_dates():
+    try:
+        conn = db.get_connection()
+        rows = db.list_ws3_off_dates(conn)
+        conn.close()
+        return jsonify({"ws3_off_dates": rows})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/system/ws3-off-dates", methods=["POST"])
+def api_system_ws3_off_dates_add():
+    payload = request.get_json(silent=True) or {}
+    mail_date = str(payload.get("mail_date") or payload.get("date") or "").strip()
+    reason = payload.get("reason")
+    try:
+        conn = db.get_connection()
+        with conn:
+            db.add_ws3_off_date(conn, mail_date, None if reason is None else str(reason))
+        rows = db.list_ws3_off_dates(conn)
+        conn.close()
+        return jsonify({"ok": True, "ws3_off_dates": rows})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/system/ws3-off-dates", methods=["DELETE"])
+def api_system_ws3_off_dates_delete():
+    mail_date = (
+        (request.args.get("date") or request.args.get("mail_date") or "")
+        or str((request.get_json(silent=True) or {}).get("mail_date") or "")
+    ).strip()
+    if not mail_date:
+        return jsonify({"error": "date required"}), 400
+    try:
+        conn = db.get_connection()
+        with conn:
+            deleted = db.delete_ws3_off_date(conn, mail_date)
+        rows = db.list_ws3_off_dates(conn)
+        conn.close()
+        return jsonify({"ok": True, "deleted": deleted, "ws3_off_dates": rows})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/system/unmatched-accounts")
 def api_system_unmatched_accounts():
     try:
@@ -872,6 +968,53 @@ def api_reports_readiness():
         data = db.query_report_readiness(conn, start, end)
         conn.close()
         return jsonify(data)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/reports/daily-review", methods=["POST"])
+def api_reports_daily_review():
+    """Acknowledge leftover issues and create daily files, or cancel creation."""
+    payload = request.get_json(silent=True) or {}
+    mail_date = str(payload.get("mail_date") or payload.get("date") or "").strip()
+    action = str(payload.get("action") or "").strip().lower()
+    note = payload.get("note")
+    if not mail_date:
+        return jsonify({"error": "mail_date required"}), 400
+    if action not in ("acknowledge", "cancel"):
+        return jsonify({"error": "action must be acknowledge or cancel"}), 400
+    try:
+        date.fromisoformat(mail_date)
+    except ValueError:
+        return jsonify({"error": "mail_date must be YYYY-MM-DD"}), 400
+    try:
+        conn = db.get_connection()
+        issues = db.detect_daily_processing_issues(conn, mail_date)
+        status = "acknowledged" if action == "acknowledge" else "cancelled"
+        review = db.set_daily_review(
+            conn,
+            mail_date,
+            status,
+            issues,
+            None if note is None else str(note),
+        )
+        conn.commit()
+        conn.close()
+        generated = None
+        if action == "acknowledge" and not exports.daily_report_set_complete(mail_date):
+            generated = exports.save_daily_report_set(mail_date)
+        return jsonify(
+            {
+                "ok": True,
+                "mail_date": mail_date,
+                "action": action,
+                "review": review,
+                "issues": issues,
+                "generated": generated,
+            }
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1716,6 +1859,51 @@ def api_export_parcel_report():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/export/parcel-tracking-report")
+def api_export_parcel_tracking_report():
+    """Parcel-report tracking numbers as a workbook of USPS tracking links."""
+    start = request.args.get("start_date")
+    end = request.args.get("end_date")
+    if not start or not end:
+        return jsonify({"error": "start_date and end_date required"}), 400
+    pn = request.args.get("parent_number", type=int)
+    cn = request.args.get("customer_number", type=int)
+    show_parents = _bool_param("show_parents", True)
+    show_main = _bool_param("show_main", True)
+    try:
+        out = exports.export_parcel_tracking_report(
+            start,
+            end,
+            pn,
+            customer_number=cn,
+            show_parents=show_parents,
+            show_main=show_main,
+        )
+        if pn is None:
+            name = exports.parcel_tracking_download_name(start, end, pn, cn)
+        else:
+            conn = db.get_connection()
+            row = conn.execute(
+                "SELECT customer_name FROM customers WHERE customer_number = ?",
+                (int(pn),),
+            ).fetchone()
+            conn.close()
+            cust_name = (row["customer_name"] if row else f"Account {pn}").strip()
+            name = exports.parcel_tracking_friendly_download_name(
+                title_name=cust_name,
+                parent_number=int(pn),
+                end_date=end,
+            )
+        return send_file(
+            out,
+            as_attachment=True,
+            download_name=name,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/export/parcel-counts-xlsx")
 def api_export_parcel_counts_xlsx():
     """PARCELS (COUNTS) grid with Retail Cost column; always loads amounts from DB."""
@@ -2074,7 +2262,8 @@ def api_export_daily_reports():
     """Generate and save the daily report set to disk for one day or a range.
 
     Accepts ``report_date`` (single) or ``start_date`` + ``end_date`` (range).
-    Idempotent: business days whose folder is already complete are skipped.
+    Idempotent by default: business days whose folder is already complete are
+    skipped. Pass ``force`` to regenerate those days.
     """
     payload = request.get_json(silent=True) or {}
 
@@ -2084,14 +2273,27 @@ def api_export_daily_reports():
             val = request.args.get(name) or request.form.get(name)
         return str(val).strip() if val else None
 
+    def _flag(name: str) -> bool:
+        val = payload.get(name)
+        if val is None:
+            val = request.args.get(name) or request.form.get(name)
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() in ("1", "true", "yes", "on") if val else False
+
     report_date = _arg("report_date")
     start = _arg("start_date")
     end = _arg("end_date")
+    force = _flag("force")
 
     if report_date:
         dates = [report_date]
     elif start and end:
-        dates = db._business_days_in_range(start, end)
+        conn = db.get_connection()
+        try:
+            dates = db._business_days_in_range(start, end, db.closed_date_set(conn))
+        finally:
+            conn.close()
     else:
         return jsonify({"error": "report_date or start_date+end_date required"}), 400
 
@@ -2101,12 +2303,32 @@ def api_export_daily_reports():
     try:
         generated: list[dict] = []
         skipped: list[str] = []
-        for d in dates:
-            if exports.daily_report_set_complete(d):
-                skipped.append(d)
-                continue
+        blocked: list[dict] = []
+        to_generate: list[str] = []
+        conn = db.get_connection()
+        try:
+            for d in dates:
+                if not force and exports.daily_report_set_complete(d):
+                    skipped.append(d)
+                    continue
+                is_blocked, issues, review = db.daily_generation_blocked(conn, d)
+                status = (review or {}).get("status")
+                if status == "cancelled":
+                    skipped.append(d)
+                    continue
+                if is_blocked:
+                    db.set_daily_review(conn, d, "pending", issues)
+                    blocked.append({"date": d, "issues": issues})
+                    continue
+                to_generate.append(d)
+            conn.commit()
+        finally:
+            conn.close()
+        for d in to_generate:
             generated.append(exports.save_daily_report_set(d))
-        return jsonify({"generated": generated, "skipped": skipped})
+        return jsonify(
+            {"generated": generated, "skipped": skipped, "blocked": blocked}
+        )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

@@ -109,6 +109,14 @@ def _is_pitney_detail_transactions(name: str) -> bool:
     return "pitney" in low and "transaction" in low
 
 
+def _is_transactions_by_account(name: str) -> bool:
+    """Pitney meter 'Transactions by Account' workbook."""
+    low = name.lower()
+    if Path(name).suffix.lower() not in (".xls", ".xlsx"):
+        return False
+    return "transactions by account" in low
+
+
 def _is_ws3_customer_mail_detail(name: str) -> bool:
     """NetSort WS3 FCFL Customer Mail Detail (xls/xlsx)."""
     low = name.lower().replace(" ", "")
@@ -134,6 +142,8 @@ def process_one_file(path: Path) -> dict:
         return importer.import_ground_advantage_retail(str(path), db_path)
     if _is_pitney_detail_transactions(name):
         return importer.import_pitney_detail_transactions(str(path), db_path)
+    if _is_transactions_by_account(name):
+        return importer.import_transactions_by_account(str(path), db_path)
     if _is_billing_csv(name) and name.lower().endswith(".csv"):
         return importer.import_billing_csv(str(path), db_path)
     if _is_bm_report_csv(name):
@@ -273,6 +283,27 @@ def generate_ready_daily_reports(window_days: int = 14) -> list[dict[str, Any]]:
             conn.close()
         if not day_ready:
             continue
+        conn = db.get_connection()
+        try:
+            blocked, issues, review = db.daily_generation_blocked(conn, d)
+            status = (review or {}).get("status")
+            if status == "cancelled":
+                continue
+            if blocked:
+                db.set_daily_review(conn, d, "pending", issues)
+                conn.commit()
+                for issue in issues:
+                    _log_line(
+                        f"{time.strftime('%Y-%m-%d %H:%M:%S')} | ISSUE | {d} | "
+                        f"{issue.get('message')}"
+                    )
+                _log_line(
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S')} | DAILY | {d} | "
+                    f"blocked ({len(issues)} issue(s); acknowledge or cancel on the dashboard)"
+                )
+                continue
+        finally:
+            conn.close()
         result = exports.save_daily_report_set(d)
         generated.append(result)
         _log_line(

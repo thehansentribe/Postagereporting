@@ -58,7 +58,9 @@ def test_report_readiness_all_present(monkeypatch):
     assert r["missing"]["postage"] == []
     assert r["missing"]["parcel"] == []
     assert r["missing"]["ws3_presort"] == []
+    assert r["missing"]["transactions"] == []
     assert r["parcel_anomalies"] == []
+    assert r["processing_issues"] == []
 
 
 def test_report_readiness_reports_created(monkeypatch):
@@ -86,6 +88,9 @@ def test_report_readiness_reports_created(monkeypatch):
                     "folder_relative": None,
                     "skipped": [],
                     "failed": [],
+                    "issues": [],
+                    "review_status": None,
+                    "blocked": False,
                 }
             ]
 
@@ -189,6 +194,69 @@ def test_business_days_in_range(monkeypatch):
         "2026-05-14",
         "2026-05-15",
     ]
+
+
+def test_business_days_skips_closed_dates():
+    days = dbmod._business_days_in_range(
+        "2026-11-25",
+        "2026-11-27",
+        {"2026-11-26"},
+    )
+    assert days == ["2026-11-25", "2026-11-27"]
+
+
+def test_report_readiness_closed_holiday_not_missing(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "holiday.db"
+        monkeypatch.setattr(dbmod, "DB_PATH", p)
+        dbmod.init_db()
+        conn = dbmod.get_connection()
+        try:
+            r = dbmod.query_report_readiness(conn, "2026-11-26", "2026-11-26")
+            week = dbmod.query_report_readiness(conn, "2026-11-25", "2026-11-27")
+        finally:
+            conn.close()
+
+    assert r["business_day_count"] == 0
+    assert r["missing"]["postage"] == []
+    assert r["missing"]["parcel"] == []
+    assert r["missing"]["ws3_presort"] == []
+    assert "2026-11-26" not in week["missing"]["postage"]
+    assert "2026-11-26" not in week["missing"]["parcel"]
+    assert "2026-11-26" not in week["missing"]["ws3_presort"]
+    assert week["business_day_count"] == 2
+
+
+def test_report_readiness_ws3_off_date_not_missing(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ws3_off.db"
+        monkeypatch.setattr(dbmod, "DB_PATH", p)
+        dbmod.init_db()
+        conn = dbmod.get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO postage_imports (file_name, file_date, row_count) VALUES ('a.csv', '2026-11-27', 1)"
+            )
+            conn.execute(
+                "INSERT INTO billing_imports (billing_id, file_name, row_count) VALUES ('b1', 'x.csv', 1)"
+            )
+            conn.execute(
+                """
+                INSERT INTO billing_records (
+                    billing_import_id, custom_account_code, account_name, time_stamp,
+                    weight_oz, usps_mail_class, billing_amount, unmatched_account
+                ) VALUES (1, 1, 'Acct', '11/27/2026 10:00', 1.0, 'USPS GROUND ADVANTAGE', 5.0, 0)
+                """
+            )
+            conn.commit()
+            r = dbmod.query_report_readiness(conn, "2026-11-27", "2026-11-27")
+        finally:
+            conn.close()
+
+    assert r["ready"] is True
+    assert r["missing"]["postage"] == []
+    assert r["missing"]["parcel"] == []
+    assert r["missing"]["ws3_presort"] == []
 
 
 def _flask_client(monkeypatch, db_path: Path):

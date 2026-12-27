@@ -61,6 +61,7 @@
         <span class="readiness-label" id="reportReadinessLabel">Checking reports…</span>
       </div>
       <div class="daily-report-notice hidden" id="dailyReportsNotice" role="status" aria-live="polite"></div>
+      <div class="processing-issues-notice hidden" id="processingIssuesNotice" role="alert"></div>
       <div class="parcel-anomaly-notice hidden" id="parcelAnomalyNotice" role="alert"></div>
       <div class="noclass-notice hidden" id="noclassNotice" role="status" aria-live="polite"></div>
       <div class="controls-row controls-options">
@@ -157,6 +158,10 @@
       </button>
       <button type="button" class="btn btn-export" id="btnExportParcel">
         <span class="export-btn-label">&#128230; Export Parcel Report</span>
+        <span class="export-btn-spinner hidden" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="btn btn-export" id="btnExportParcelTracking" title="Tracking numbers from the parcel report, each linked to USPS tracking">
+        <span class="export-btn-label">&#128279; Export Parcel Tracking</span>
         <span class="export-btn-spinner hidden" aria-hidden="true"></span>
       </button>
       <button type="button" class="btn btn-export" id="btnExportParcelZoneSummary">
@@ -401,6 +406,22 @@
       <div class="modal-footer">
         <button type="button" class="btn" id="btnPreviewParcelEdit">Preview changes</button>
         <button type="button" class="btn btn-primary" id="btnApplyParcelEdit" disabled>Apply update</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay hidden" id="dailyReportsRecreateOverlay" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="dailyReportsRecreateTitle">
+    <div class="modal modal-confirm" role="document">
+      <div class="modal-header">
+        <h2 class="modal-title" id="dailyReportsRecreateTitle">Daily reports already created</h2>
+        <button type="button" class="btn btn-modal-close" id="btnCloseDailyReportsRecreate" aria-label="Close">&#10005;</button>
+      </div>
+      <div class="modal-body">
+        <p id="dailyReportsRecreateMessage"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="btnCancelDailyReportsRecreate">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmDailyReportsRecreate">Create new report</button>
       </div>
     </div>
   </div>

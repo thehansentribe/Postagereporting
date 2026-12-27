@@ -521,6 +521,181 @@ def process_bm_file(
     return import_bm_csv(csv_path, db_path, file_date_override=file_date_override)
 
 
+def _txn_header_columns(rows: list[tuple[Any, ...]]) -> tuple[int | None, int | None]:
+    """Return 0-based (pieces_col, cost_col) from the Transactions-by-Account header."""
+    pieces_col: int | None = None
+    cost_col: int | None = None
+    for row in rows[:8]:
+        for i, val in enumerate(row):
+            if val is None:
+                continue
+            label = str(val).strip().lower().replace("  ", " ")
+            if label == "pieces":
+                pieces_col = i
+            elif label in ("total cost", "total cost "):
+                cost_col = i
+    return pieces_col, cost_col
+
+
+def _txn_time_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, datetime):
+        return val.strftime("%H:%M:%S")
+    return str(val).strip()
+
+
+def _txn_is_account_row(account_raw: Any, workstation: Any) -> bool:
+    if workstation is not None and str(workstation).strip():
+        return False
+    if account_raw is None:
+        return False
+    s = str(account_raw).strip()
+    if not s or s.lower() == "date":
+        return False
+    return bool(re.fullmatch(r"\d+", s))
+
+
+def parse_transactions_by_account_xlsx(xlsx_path: str) -> tuple[str, list[dict[str, Any]]]:
+    """
+    Parse a Pitney ``Transactions by Account`` workbook.
+
+    Mail date comes from the header range (row 3), not the filename (the
+    filename date is the report pull day). Pieces column is taken from the
+    header row because it has shifted between col 21 and 22.
+    """
+    xlsx_path = resolve_xlsx_path(xlsx_path)
+    wb = load_workbook(xlsx_path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        rows = [tuple(row) for row in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
+
+    mail_date: str | None = None
+    for row in rows[:6]:
+        for val in row[:6]:
+            parsed = _parse_effective_date_any(val)
+            if parsed:
+                mail_date = parsed
+                break
+        if mail_date:
+            break
+    if not mail_date:
+        raise ValueError(
+            f"Cannot parse mail date from Transactions by Account header in "
+            f"{os.path.basename(xlsx_path)}"
+        )
+
+    pieces_col, cost_col = _txn_header_columns(rows)
+    if pieces_col is None:
+        pieces_col = 21
+    events: list[dict[str, Any]] = []
+    current_account: int | None = None
+    for i, row in enumerate(rows, start=1):
+        if not row:
+            continue
+        a = row[0] if len(row) > 0 else None
+        workstation = row[2] if len(row) > 2 else None
+        if _txn_is_account_row(a, workstation):
+            current_account = strip_zeros(a)
+            continue
+        wsname = str(workstation).strip() if workstation is not None else ""
+        if not wsname.upper().startswith("MS"):
+            continue
+        pieces_raw = row[pieces_col] if len(row) > pieces_col else None
+        pieces = _bm_cell_int(pieces_raw)
+        if pieces <= 0:
+            continue
+        cost_val: float | None = None
+        candidates = []
+        if cost_col is not None:
+            candidates.extend([cost_col, cost_col + 1])
+        candidates.extend([25, 26])
+        for ci in candidates:
+            if ci < 0 or ci >= len(row):
+                continue
+            parsed_cost = safe_real(row[ci])
+            if parsed_cost is not None:
+                cost_val = parsed_cost
+                break
+        operator = str(row[5]).strip() if len(row) > 5 and row[5] is not None else ""
+        mail_class = str(row[10]).strip() if len(row) > 10 and row[10] is not None else ""
+        events.append(
+            {
+                "account_code": current_account,
+                "workstation": wsname,
+                "operator": operator,
+                "mail_class": mail_class,
+                "time_start": _txn_time_str(row[13] if len(row) > 13 else None),
+                "time_end": _txn_time_str(row[14] if len(row) > 14 else None),
+                "pieces": pieces,
+                "total_cost": cost_val,
+                "source_row": i,
+            }
+        )
+    return mail_date, events
+
+
+def import_transactions_by_account(
+    xlsx_path: str, db_path: Path | str
+) -> dict[str, Any]:
+    """Import a Transactions-by-Account file; replaces any prior import for that mail date."""
+    file_name = os.path.basename(xlsx_path)
+    mail_date, events = parse_transactions_by_account_xlsx(xlsx_path)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        db._ensure_account_txn_tables(conn)
+        cur = conn.cursor()
+        for row in cur.execute(
+            "SELECT id FROM account_txn_imports WHERE mail_date = ? OR file_name = ?",
+            (mail_date, file_name),
+        ).fetchall():
+            cur.execute("DELETE FROM account_txn_imports WHERE id = ?", (row[0],))
+        cur.execute(
+            "INSERT INTO account_txn_imports (file_name, mail_date, row_count) VALUES (?, ?, ?)",
+            (file_name, mail_date, len(events)),
+        )
+        import_id = cur.lastrowid
+        cur.executemany(
+            """
+            INSERT INTO account_txn_events (
+                import_id, mail_date, account_code, workstation, operator,
+                mail_class, time_start, time_end, pieces, total_cost, source_row
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    import_id,
+                    mail_date,
+                    ev["account_code"],
+                    ev["workstation"],
+                    ev["operator"],
+                    ev["mail_class"],
+                    ev["time_start"],
+                    ev["time_end"],
+                    ev["pieces"],
+                    ev["total_cost"],
+                    ev["source_row"],
+                )
+                for ev in events
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "file_name": file_name,
+        "file_date": mail_date,
+        "mail_date": mail_date,
+        "rows_imported": len(events),
+        "row_count": len(events),
+    }
+
+
 def safe_real(value: Any) -> float | None:
     try:
         s = str(value).strip()

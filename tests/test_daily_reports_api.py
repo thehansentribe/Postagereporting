@@ -83,6 +83,17 @@ def test_daily_reports_api_single_day_and_idempotent(monkeypatch, tmp_path):
         assert j2["generated"] == []
         assert j2["skipped"] == ["2026-07-08"]
 
+        # Force regenerates a day that was already complete.
+        r3 = client.post(
+            "/api/export/daily-reports",
+            json={"report_date": "2026-07-08", "force": True},
+        )
+        assert r3.status_code == 200
+        j3 = r3.get_json()
+        assert len(j3["generated"]) == 1
+        assert j3["skipped"] == []
+        assert j3["generated"][0]["complete"] is True
+
 
 def test_daily_reports_api_range(monkeypatch, tmp_path):
     monkeypatch.setattr(exportsmod, "POSTAGE_REPORTS_DIR", tmp_path / "PostageReports")
